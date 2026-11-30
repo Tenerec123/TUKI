@@ -378,10 +378,9 @@ def test_wake_word_only_transcript_yields_end_and_no_audio(monkeypatch):
 # --- _strip_wake_word (defense in depth) -------------------------------------
 
 
-def test_all_providers_empty_or_failed_reaches_wake_as_error(monkeypatch):
-    # S10 wake path: when every provider fails or returns no text, the
-    # ValueError propagates out of voice_agent_logic; the voice WebSocket
-    # already converts it into {"type": "error", ...} for the client.
+def test_all_providers_empty_yields_end_without_error(monkeypatch):
+    # New contract: an empty transcript is a valid result, so no error is
+    # raised. The empty turn tears down and emits an "end" marker instead.
     from backend.ai import stt as stt_pkg
     from backend.ai.voice import agent as va
 
@@ -413,7 +412,7 @@ def test_all_providers_empty_or_failed_reaches_wake_as_error(monkeypatch):
     )
     monkeypatch.setattr(va, "get_stt_provider", lambda name=None: _P())
 
-    # The TTS socket opens before STT; a failing STT never consumes its audio.
+    # The TTS socket opens before STT; an empty turn tears it down.
     class _Session:
         async def start(self):
             pass
@@ -430,8 +429,8 @@ def test_all_providers_empty_or_failed_reaches_wake_as_error(monkeypatch):
     async def collect():
         return [item async for item in va.voice_agent_logic(_FakePCMStream(), streaming_path=True)]
 
-    with pytest.raises(ValueError, match="No STT provider produced a transcript"):
-        asyncio.run(asyncio.wait_for(collect(), timeout=5.0))
+    res = asyncio.run(asyncio.wait_for(collect(), timeout=5.0))
+    assert res == [{"type": "end"}]
 
 
 def test_stt_provider_error_tears_down_tts_connect_and_session_once(monkeypatch):
@@ -500,12 +499,11 @@ def test_stt_provider_error_tears_down_tts_connect_and_session_once(monkeypatch)
     async def collect():
         return [item async for item in va.voice_agent_logic(_FakePCMStream(), streaming_path=True)]
 
-    with pytest.raises(RuntimeError) as excinfo:
+    with pytest.raises(stt_pkg.NoTranscriptError):
         asyncio.run(asyncio.wait_for(collect(), timeout=5.0))
 
-    # The WebSocket route serializes whatever exception arrives, so it must be
-    # the provider's own error, not an unwrapped substitute.
-    assert excinfo.value is original_error
+    # The teardown contract still holds: the TTS socket opened before STT must
+    # be cancelled and closed exactly once on a total STT failure.
     assert start_calls == [True]
     assert cancelled_calls == [True], "the pending TTS connect task must be cancelled and joined"
     assert close_calls == [True], "session.close() must run exactly once"
