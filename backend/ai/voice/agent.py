@@ -10,7 +10,7 @@ from ...logic.memory import get_or_create_memory_conversation, reset_if_stale
 from ...database import SessionLocal
 from ...schemas import ConversationSchema, ConversationUpdate, MessageBase
 from ..chat import _db_format_new_messages, build_messages
-from ..stt import get_stt_provider, transcribe_stream_with_fallback
+from ..stt import preconnect_stt, transcribe_stream_with_fallback
 from ..agent import openai_agent
 from .fast_path import route_fast_path
 from ..config import get_model_config_for, AUDIO_SYSTEM_PROMPT
@@ -365,20 +365,14 @@ async def voice_agent_logic(
 
     # Pre-open the STT socket in parallel with the TTS handshake so the
     # connect cost (0.4-1.9s) overlaps the client wait / STT listen instead
-    # of being pure latency. Only Deepgram supports pre-open; other providers
-    # (and fakes) fall back to opening their own socket.
+    # of being pure latency. Providers that cannot pre-connect (and fakes)
+    # return None and fall back to opening their own socket.
     stt_preconnect_task = None
     preopened_ws = preopened_stt  # may be provided by caller (aggressive preconnect)
-    provider = get_stt_provider()
     if preopened_stt is None:
-        try:
-            from ..stt.deepgram import DeepgramSTTProvider
+        stt_preconnect_task = asyncio.create_task(preconnect_stt(language="es"))
 
-            if isinstance(provider, DeepgramSTTProvider):
-                stt_preconnect_task = asyncio.create_task(provider.preconnect(language="es", raw_pcm=True))
-        except Exception:
-            stt_preconnect_task = None
-
+    stt_timing: dict = {}
     try:
         perf["t_stt"] = time.perf_counter()
         if stt_preconnect_task is not None:
@@ -388,9 +382,9 @@ async def voice_agent_logic(
                 preopened_ws = None
         transcription = await transcribe_stream_with_fallback(
             stream,
-            selected_provider=provider,
             language="es",
             preopened_ws=preopened_ws,
+            timing=stt_timing,
         )
     except BaseException:
         # The socket was opened before STT; when STT itself raises (S11: every
@@ -418,9 +412,9 @@ async def voice_agent_logic(
     perf["eos"] = time.perf_counter()
     perf["stt"] = (perf["eos"] - perf["t_stt"]) * 1000
     perf["transcript"] = transcription
-    # Surface the Deepgram provider's phase timings (connect/listen/finalize)
+    # Surface the STT provider's phase timings (connect/listen/finalize)
     # instead of an always-empty dict, so the turn log reports real values.
-    perf["stt_timing"] = getattr(provider, "timing", {}) or {}
+    perf["stt_timing"] = stt_timing
     # The handshake overlapped STT if it finished before the user stopped talking.
     perf["connect_overlapped"] = (connect_task.done() if connect_task is not None else True)
     # Perceived timeline: anchor at t_client_stop minus client-reported lag

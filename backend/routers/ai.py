@@ -1,7 +1,7 @@
 from ..schemas import Prompt
 from fastapi import APIRouter, UploadFile, File, HTTPException, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
-from ..ai.stt import transcribe_with_fallback, get_stt_provider
+from ..ai.stt import transcribe_with_fallback, preconnect_stt
 from ..ai.tts import get_tts_provider
 from ..ai.stream_manager import stream_manager
 from ..ai.chat import chat_persistence_wrapper
@@ -95,16 +95,9 @@ async def voice_agent_ws(websocket: WebSocket):
             start_data = None
     if start_data and start_data.get("type") == "start":
         try:
-            from backend.ai.stt.deepgram import DeepgramSTTProvider
-
-            stt_provider = get_stt_provider()
-            if isinstance(stt_provider, DeepgramSTTProvider):
-                try:
-                    preopened_stt = await asyncio.wait_for(
-                        stt_provider.preconnect(language="es", raw_pcm=True), timeout=2.0
-                    )
-                except Exception:
-                    preopened_stt = None
+            preopened_stt = await asyncio.wait_for(
+                preconnect_stt(language="es"), timeout=2.0
+            )
         except Exception as exc:
             print(f"[voice-agent-ws] stt preconnect failed: {exc}")
             preopened_stt = None

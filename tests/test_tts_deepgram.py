@@ -134,14 +134,25 @@ def _stub_streaming_pipeline(monkeypatch, va, audio_items, sample_rate=24000):
     The producer task must never reach a live LLM/DB call even if the event
     loop gets a chance to run it before the consumer cancels it.
     """
-    async def fake_transcribe_stream(stream, **_kwargs):
-        return "hola"
-    fake_provider = type('P', (), {'transcribe_stream': staticmethod(fake_transcribe_stream)})()
-    monkeypatch.setattr(va, "get_stt_provider", lambda name=None: fake_provider)
+    from backend.ai import stt as stt_pkg
+    from backend.ai.stt.base import STTStreamProvider
+
+    class _FakeSTT(STTStreamProvider):
+        async def transcribe(self, audio, **_kwargs):
+            return "hola"
+
+        async def transcribe_stream(self, stream, **_kwargs):
+            return "hola"
+
+    monkeypatch.setattr(stt_pkg, "get_stt_provider", lambda name: _FakeSTT())
+
+    async def no_preconnect(provider_name=None, language="es"):
+        return None
+
+    monkeypatch.setattr(va, "preconnect_stt", no_preconnect)
     # The retry wrapper now resolves ordering from the STT package itself;
     # keep this fake provider aligned with that configuration instead of
     # consulting any configured local keys/database state.
-    from backend.ai import stt as stt_pkg
     monkeypatch.setattr(stt_pkg, "get_available_stt_providers", lambda: ["deepgram"])
     monkeypatch.setattr(
         stt_pkg,

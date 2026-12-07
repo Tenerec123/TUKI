@@ -38,7 +38,6 @@ from backend.ai.agent import openai_agent  # noqa: E402
 from backend.ai.config import get_app_setting, get_model_config_for  # noqa: E402
 from backend.ai.stt import (  # noqa: E402
     get_available_stt_providers,
-    get_stt_provider,
     transcribe_stream_with_fallback,
 )
 from backend.ai.tts import get_tts_provider  # noqa: E402
@@ -217,10 +216,10 @@ async def stage_stt(pcm16: bytes, iterations: int) -> None:
     finalize: list[float] = []
     wall: list[float] = []
     for i in range(iterations):
-        provider = get_stt_provider()
         t0 = time.perf_counter()
+        timing: dict = {}
         transcript = await transcribe_stream_with_fallback(
-            paced_frames(pcm16), selected_provider=provider, language="es"
+            paced_frames(pcm16), language="es", timing=timing
         )
         wall.append(ms(time.perf_counter() - t0))
         timing = getattr(provider, "timing", {}) or {}

@@ -321,13 +321,22 @@ def _stub_race_pipeline(
     duplex sessions.
     """
     from backend.ai import stt as stt_pkg
+    from backend.ai.stt.base import STTStreamProvider
     from backend.ai.tts.base import TTSTurnEnd
 
-    async def fake_transcribe_stream(stream, **_kwargs):
-        return transcript
+    class _FakeSTT(STTStreamProvider):
+        async def transcribe(self, audio, **_kwargs):
+            return transcript
 
-    fake_stt = type("P", (), {"transcribe_stream": staticmethod(fake_transcribe_stream)})()
-    monkeypatch.setattr(va, "get_stt_provider", lambda name=None: fake_stt)
+        async def transcribe_stream(self, stream, **_kwargs):
+            return transcript
+
+    monkeypatch.setattr(stt_pkg, "get_stt_provider", lambda name: _FakeSTT())
+
+    async def no_preconnect(provider_name=None, language="es"):
+        return None
+
+    monkeypatch.setattr(va, "preconnect_stt", no_preconnect)
     # The retry wrapper resolves provider ordering from the STT package.
     monkeypatch.setattr(stt_pkg, "get_available_stt_providers", lambda: ["deepgram"])
     monkeypatch.setattr(
