@@ -18,6 +18,11 @@ def test_lifespan_completes_when_embedding_warmup_raises(monkeypatch):
 
     monkeypatch.setattr(main, "get_embedding_model", _boom)
 
+    async def _no_mcp_discovery():
+        return []
+
+    monkeypatch.setattr(main, "refresh_mcp_tools", _no_mcp_discovery)
+
     async def scenario():
         async with lifespan(api):
             return "serving"
@@ -40,6 +45,11 @@ def test_lifespan_survives_a_stalled_warmup(monkeypatch):
             return [[0.0]]
 
     monkeypatch.setattr(main, "get_embedding_model", lambda: _HangingModel())
+
+    async def _no_mcp_discovery():
+        return []
+
+    monkeypatch.setattr(main, "refresh_mcp_tools", _no_mcp_discovery)
 
     async def scenario():
         async with lifespan(api):
