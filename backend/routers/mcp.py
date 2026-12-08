@@ -3,7 +3,7 @@ from sqlalchemy.orm import Session
 
 from ..database import get_db
 from ..schemas import McpServerCreate, McpServerInfo, McpServerUpdate
-from ..ai.tools.discovery import refresh_mcp_tools
+from ..ai.tools import refresh_mcp_tools
 from ..logic.mcp import (
     create_mcp_server_logic,
     delete_mcp_server_logic,

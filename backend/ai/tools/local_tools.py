@@ -9,6 +9,8 @@ from . import read
 from . import exec
 from . import subagents
 
+LOCAL_TOOL_MODULES = (read, exec, subagents)
+
 
 # ── Type mapping for JSON schema generation ────────────────────────────
 
@@ -86,9 +88,7 @@ def _discover_module_tools():
     ToolDict = {}
     tool_schemas = []
 
-    modules = [read, exec, subagents]
-
-    for module in modules:
+    for module in LOCAL_TOOL_MODULES:
         for name, func in inspect.getmembers(module, inspect.isfunction):
             if func.__module__ != module.__name__:
                 continue

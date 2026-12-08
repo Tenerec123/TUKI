@@ -14,7 +14,7 @@ from ..stt import get_stt_provider, transcribe_stream_with_fallback
 from ..agent import openai_agent
 from .fast_path import route_fast_path
 from ..config import get_model_config_for, AUDIO_SYSTEM_PROMPT
-from ..tools.discovery import ORCHESTRATOR_TOOL_SCHEMAS
+from ..tools import ORCHESTRATOR_TOOL_SCHEMAS
 from ..tts import TTSSession, get_tts_provider, iter_wav_turns, TTSTurnEnd
 from ..tts.sanitize import MarkdownSanitizer, sanitize_chunk_report, sanitize_stream_report
 from . import log as voicelog

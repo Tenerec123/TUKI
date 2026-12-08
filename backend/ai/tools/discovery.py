@@ -1,41 +1,23 @@
-"""Auto-discovery orchestrator: combines frozen LOCAL tools with live MCP tools."""
+"""Combined tool registry and MCP interface: local eager, MCP lazy.
 
-import asyncio
-from concurrent.futures import ThreadPoolExecutor
-from .mcp_tools import _discover_mcp_tools, _load_mcps, _discover_mcp_tools_with_status, execute_mcp_tool
+Importing this module is cheap by design: local tools are introspected
+once and nothing here imports mcp_tools at module level — the MCP tier
+loads inside the functions that actually need it. The MCP half of the
+registry is spliced in place by refresh_mcp_tools(), awaited from the
+app lifespan at boot and from the MCP CRUD routes after mutations.
+"""
+
+from ...schemas import McpServerInfo
 from .local_tools import ToolDict, TOOL_SCHEMAS, execute_local_tool
 
-
-def _run_sync(coro):
-    """Run a coroutine to completion even if an event loop is already running.
-
-    asyncio.run() refuses when a loop is active (uvicorn imports the app INSIDE
-    its running serve() loop), and on Python 3.13 a private loop's
-    run_until_complete() is rejected too. Safest path: run asyncio.run() in a
-    worker thread, where no loop is running at all.
-    """
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(coro)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, coro).result()
-
-
-def _discover_tools():
-    """Build the combined schema list at import time."""
-    mcp_schemas = _run_sync(_discover_mcp_tools())
-    return [*TOOL_SCHEMAS, *mcp_schemas]
-
-
-# ── Run discovery once at import time ──────────────────────────────────
-
-ALL_TOOL_SCHEMAS = _discover_tools()
 
 ORCHESTRATOR_BLACKLIST = {
     "WebFetch",
 }
 
+# Local half present from import. refresh_mcp_tools() mutates BOTH lists
+# in place so import-time bindings in consumers stay valid.
+ALL_TOOL_SCHEMAS = list(TOOL_SCHEMAS)
 ORCHESTRATOR_TOOL_SCHEMAS = [
     s for s in ALL_TOOL_SCHEMAS
     if s['function']['name'] not in ORCHESTRATOR_BLACKLIST
@@ -46,11 +28,13 @@ async def refresh_mcp_tools() -> list[dict]:
     """Re-discover MCP servers from the DB and splice their schemas in place.
 
     Only the MCP half is refreshed — local tool schemas never change at
-    runtime. Call after MCP CRUD mutations. Returns per-server diagnostics so
-    the UI can report failures:
+    runtime. Call once at boot and after MCP CRUD mutations. Returns
+    per-server diagnostics so the UI can report failures:
       [{"name": ..., "status": "ok", "tools": [...]} |
        {"name": ..., "status": "error", "error": "..."}]
     """
+    from .mcp_tools import _discover_mcp_tools_with_status, _load_mcps
+
     mcps = _load_mcps()
     new_schemas, diagnostics = await _discover_mcp_tools_with_status(mcps)
     ALL_TOOL_SCHEMAS[:] = [*TOOL_SCHEMAS, *new_schemas]
@@ -59,6 +43,21 @@ async def refresh_mcp_tools() -> list[dict]:
         if s['function']['name'] not in ORCHESTRATOR_BLACKLIST
     ]
     return diagnostics
+
+
+async def test_mcp_server(mcp: McpServerInfo) -> dict:
+    """Open one server's session and report its tools, or a readable error.
+
+    Pure probe: no schemas are spliced and no live registry entry is
+    created, so testing a disabled server has no side effects.
+    """
+    from .mcp_tools import _fetch_mcp_tools, _format_exception
+
+    try:
+        tools = await _fetch_mcp_tools(mcp)
+        return {"ok": True, "tools": sorted(t["function"]["name"] for t in tools)}
+    except Exception as exc:  # noqa: BLE001 - any transport error goes to the UI
+        return {"ok": False, "error": _format_exception(exc)}
 
 
 # ── Dispatch ───────────────────────────────────────────────────────────
@@ -72,6 +71,7 @@ async def execute_tool_call(id: int, name: str, arguments: str) -> tuple:
         if func:
             return await execute_local_tool(id, name, func, arguments)
         elif (parts := name.split("_", 2)) and parts[0] == "mcp":
+            from .mcp_tools import execute_mcp_tool
             return await execute_mcp_tool(id, parts[1], parts[2], arguments)
         else:
             print(f"[TOOL] {name} NOT FOUND in ToolDict")
