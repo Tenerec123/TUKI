@@ -59,6 +59,20 @@ class TTSProvider(ABC):
         """Return a NEW, unstarted session. One per conversation: both providers bind voice and media settings at connect and cannot change them after."""
 
 
+class TTSStreamProvider(TTSProvider):
+    """Tier marker: a provider whose session synthesizes while text arrives.
+
+    Both tiers satisfy the same TTSSession contract; the difference is
+    WHEN synthesis starts. Stream providers overlap audio with the LLM
+    stream (time-to-first-audio before the turn's text is complete),
+    while base-tier providers synthesize once per flush. The tier exists
+    so selection code and future callers can reason about latency
+    explicitly via isinstance(provider, TTSStreamProvider).
+    """
+
+    pass
+
+
 def wav_bytes(pcm: bytes, sample_rate: int) -> bytes:
     """Wrap raw linear16 PCM in a 44-byte WAV header.
 

@@ -3,6 +3,7 @@ from typing import AsyncIterator
 from .base import (
     TTSSession,
     TTSProvider,
+    TTSStreamProvider,
     TTSTurnEnd,
     iter_wav_turns,
 )
@@ -12,8 +13,8 @@ from ..config import get_app_setting
 from ..credentials import ProviderCredentialError, get_provider_key
 
 _PROVIDERS = {
-    "openrouter": OpenRouterTTSProvider,
     "deepgram": DeepgramTTSProvider,
+    "openrouter": OpenRouterTTSProvider,
 }
 
 
@@ -193,56 +194,77 @@ class FailoverTTSSession(TTSSession):
         await self._active.close()
 
 
-def _has_tts_key(provider_name: str) -> bool:
+def _is_configured(provider_name: str) -> bool:
     try:
         get_provider_key(provider_name)
-    except ProviderCredentialError:
+    except Exception:
         return False
     return True
 
 
-def get_tts_provider(provider_name: str | None = None) -> TTSProvider:
-    """Return the configured TTS provider with a key-backed failover.
+def get_available_tts_providers() -> list[str]:
+    """Return selectable TTS providers, in the default preference order."""
+    return [name for name in _PROVIDERS if _is_configured(name)]
 
-    Deepgram is the default when available; OpenRouter is the fallback. The
-    ``tts_provider`` application setting may prefer either configured provider.
+
+def _provider_order(provider_name: str | None) -> list[str]:
+    """Preference order: the picked provider first, then configured alternatives.
+
+    An explicit ``provider_name`` is the operator's choice — a missing key
+    raises instead of silently switching. With no pick, the ``tts_provider``
+    app setting counts only when its key exists (a stale setting degrades
+    to the default order); unknown names always raise.
     """
-    explicitly_requested = provider_name is not None
     if provider_name is None:
-        provider_name = get_app_setting('tts_provider')
-    if provider_name is not None and not explicitly_requested and not _has_tts_key(provider_name):
-        provider_name = None
+        provider_name = get_app_setting("tts_provider")
+        if provider_name is not None and not _is_configured(provider_name):
+            provider_name = None
     if provider_name is None:
-        provider_name = "deepgram" if _has_tts_key("deepgram") else "openrouter"
-
-    provider_cls = _PROVIDERS.get(provider_name)
-    if provider_cls is None:
+        return [name for name in _PROVIDERS if _is_configured(name)]
+    if provider_name not in _PROVIDERS:
         raise ValueError(
             f"Unknown TTS provider '{provider_name}'. "
             f"Available providers: {', '.join(sorted(_PROVIDERS))}"
         )
-    if not _has_tts_key(provider_name):
+    if not _is_configured(provider_name):
         raise ProviderCredentialError(
             f'API key for provider "{provider_name}" is not configured'
         )
+    return [provider_name, *[
+        name for name in _PROVIDERS
+        if name != provider_name and _is_configured(name)
+    ]]
 
-    other_name = "openrouter" if provider_name == "deepgram" else "deepgram"
-    if not _has_tts_key(other_name):
-        return provider_cls()
+
+def get_tts_provider(provider_name: str | None = None) -> TTSProvider:
+    """Return the configured TTS provider, with failover when a second one is keyed.
+
+    The primary honors the explicit pick or the ``tts_provider`` app
+    setting; when another configured provider exists, the returned provider
+    wraps both so a mid-session failure switches without losing the turn.
+    """
+    order = _provider_order(provider_name)
+    if not order:
+        raise ValueError("No TTS provider is configured")
+    if len(order) == 1:
+        return _PROVIDERS[order[0]]()
+    primary_name, fallback_name = order[0], order[1]
     return FailoverTTSProvider(
-        provider_name,
-        provider_cls(),
-        other_name,
-        _PROVIDERS[other_name](),
+        primary_name,
+        _PROVIDERS[primary_name](),
+        fallback_name,
+        _PROVIDERS[fallback_name](),
     )
 
 
 __all__ = [
-    "get_tts_provider",
     "FailoverTTSProvider",
     "FailoverTTSSession",
     "TTSSession",
     "TTSProvider",
+    "TTSStreamProvider",
     "TTSTurnEnd",
+    "get_available_tts_providers",
+    "get_tts_provider",
     "iter_wav_turns",
 ]

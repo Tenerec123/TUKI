@@ -27,7 +27,7 @@ import websockets
 
 from ..voice import log as voicelog
 from ..credentials import get_provider_key
-from .base import TTSSession, TTSProvider, TTSTurnEnd
+from .base import TTSSession, TTSStreamProvider, TTSTurnEnd
 
 DEEPGRAM_TTS_WS_URL = "wss://api.deepgram.com/v1/speak"
 
@@ -349,7 +349,7 @@ class DeepgramTTTSession(TTSSession):
         voicelog.debug(f"unhandled event type={msg_type}", source="tts")
 
 
-class DeepgramTTSProvider(TTSProvider):
+class DeepgramTTSProvider(TTSStreamProvider):
     """Streaming TTS provider backed by Deepgram Aura over a WebSocket."""
 
     def __init__(
