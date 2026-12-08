@@ -1,9 +1,10 @@
-"""Pytest bootstrap: stub MCP tool discovery before any test module imports it.
+"""Pytest bootstrap: stub the tools registry before any test imports it.
 
-Importing the real ``backend.ai.tools.discovery`` module runs discovery at
-import time (DB query plus stdio/HTTP MCP connections and external processes),
-so pytest collection must never execute it. Tests that need the names only
-read the stub's empty schemas.
+The real registry pulls the DB/model chain at import (backend.models runs
+create_all on import) and its refresh reaches Postgres and MCP servers.
+Tests import voice.agent and the routers transitively, so a pre-seeded
+stub keeps collection hermetic: schemas are empty lists and dispatch
+raises instead of touching real infrastructure.
 """
 
 import sys
@@ -27,6 +28,7 @@ def _seed_discovery_stub() -> None:
     stub.ORCHESTRATOR_TOOL_SCHEMAS = []
     stub.execute_tool_call = _discovery_unavailable
     stub.refresh_mcp_tools = _discovery_unavailable
+    stub.test_mcp_server = _discovery_unavailable
     sys.modules["backend.ai.tools.discovery"] = stub
 
 

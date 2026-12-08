@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from ..models import McpServer
 from ..schemas import McpServerCreate, McpServerInfo, McpServerUpdate
-from ..ai.tools import mcp_tools
+from ..ai.tools import test_mcp_server
 
 # Sentinel returned by GET for http header values that are secrets
 # (e.g. Authorization). The UI sends it back unchanged on update and the
@@ -103,9 +103,4 @@ async def test_mcp_server_logic(db: Session, server_id: int) -> dict:
     row = db.get(McpServer, server_id)
     if row is None:
         raise HTTPException(status_code=404, detail=f"MCP server {server_id} not found")
-    info = McpServerInfo.from_row(row)
-    try:
-        tools = await mcp_tools._fetch_mcp_tools(info)
-        return {"ok": True, "tools": sorted(tool["function"]["name"] for tool in tools)}
-    except Exception as exc:  # noqa: BLE001 - surface any transport error to the UI
-        return {"ok": False, "error": mcp_tools._format_exception(exc)}
+    return await test_mcp_server(McpServerInfo.from_row(row))

@@ -4,7 +4,7 @@ from contextvars import ContextVar
 from collections.abc import AsyncIterator
 from uuid import uuid4
 from datetime import datetime
-from .tools.discovery import execute_tool_call
+from .tools import execute_tool_call
 from .config import get_orchestrator_provider_pin
 from . import cost_tracker
 from openai import AsyncOpenAI

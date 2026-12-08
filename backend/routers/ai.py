@@ -7,7 +7,7 @@ from ..ai.chat import chat_persistence_wrapper
 from ..ai.agent import openai_agent
 from ..ai.voice.agent import voice_agent_logic
 from ..ai.config import get_model_config, AUDIO_SYSTEM_PROMPT
-from ..ai.tools.discovery import ALL_TOOL_SCHEMAS
+from ..ai.tools import ALL_TOOL_SCHEMAS
 import asyncio
 import json
 import time

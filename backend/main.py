@@ -5,6 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from backend.routers import config, tasks, routines, projects, conversations, notes, events, blocks, ai, mcp
 from backend.wake_models import ensure_wake_models
 from backend.models import get_embedding_model
+from backend.ai.tools import refresh_mcp_tools
 from pathlib import Path
 import anyio
 import time
@@ -49,6 +50,13 @@ async def lifespan(app: FastAPI):
         print(f"[warmup] embedding model ready in {time.perf_counter() - started:.1f}s")
     except Exception as exc:
         print(f"[warmup] embedding warmup failed, will load lazily: {exc}")
+
+    # MCP tool discovery runs here, not at import: importing the AI tools
+    # package stays free of MCP sessions, and per-server failures come back
+    # as diagnostics instead of aborting boot.
+    started = time.perf_counter()
+    diagnostics = await refresh_mcp_tools()
+    print(f"[boot] mcp tools ready in {time.perf_counter() - started:.1f}s: {diagnostics}")
 
     yield  # Aquí es donde la aplicación se queda corriendo
     

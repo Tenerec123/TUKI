@@ -9,7 +9,6 @@ from ...models import McpServer
 from ...schemas import McpServerInfo
 
 
-# Live MCP server configs keyed by name. Updated at import and on every refresh.
 MCP_SERVERS: dict[str, McpServerInfo] = {}
 
 
@@ -71,6 +70,7 @@ def _format_exception(exc: BaseException) -> str:
 
 
 async def _fetch_mcp_tools(mcp: McpServerInfo):
+    """Open one MCP server's session and list its tools as schemas."""
     async with open_mcp_session(mcp) as session:
         result = await session.list_tools()
         return [format_mcp_tool(tool, mcp.name) for tool in result.tools]
@@ -100,14 +100,6 @@ async def _discover_mcp_tools_with_status(mcps):
                 "tools": [s["function"]["name"] for s in res],
             })
     return schemas, diagnostics
-
-
-async def _discover_mcp_tools(mcps=None):
-    """Discover tool schemas for all enabled servers. Used at import time."""
-    if mcps is None:
-        mcps = _load_mcps()
-    schemas, _ = await _discover_mcp_tools_with_status(mcps)
-    return schemas
 
 
 def _format_mcp_result(result) -> str:

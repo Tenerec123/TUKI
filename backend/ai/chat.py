@@ -7,7 +7,7 @@ from . import cost_tracker
 from .stream_manager import stream_manager
 from .config import MAX_AGENTIC_ROUNDS, SYSTEM_PROMPT, get_model_config_for
 from .credentials import create_chat_client
-from .tools.discovery import ORCHESTRATOR_TOOL_SCHEMAS
+from .tools import ORCHESTRATOR_TOOL_SCHEMAS
 from sqlalchemy import update
 from decimal import Decimal
 import asyncio
