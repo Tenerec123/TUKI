@@ -9,6 +9,7 @@ from ...logic.routines import get_all_routine_logic, search_routines_logic
 from ...logic.events import get_all_events_logic, search_events_logic
 from ...logic.blocks import get_all_blocks_logic, search_blocks_logic, get_block_exceptions_logic, get_block_occurrences_logic
 from ...logic.notes import get_note_logic, search_notes_logic
+from ...logic.weather import get_weather
 import urllib.request
 import json
 import urllib.parse
@@ -189,45 +190,7 @@ def Weather(city: str = None):
     Args:
         city: City name (optional).
     '''
-
-    if city is None:
-        city = os.environ.get('WEATHER_DEFAULT_CITY', '')
-        if not city:
-            return {'error': 'No city specified and WEATHER_DEFAULT_CITY not set in .env'}
-
-    try:
-        encoded = urllib.parse.quote(city)
-        url = f"https://wttr.in/{encoded}?format=j1"
-        with urllib.request.urlopen(url, timeout=10) as response:
-            data = json.loads(response.read().decode())
-
-        current = data['current_condition'][0]
-        result = {
-            'city': data['nearest_area'][0]['areaName'][0]['value'],
-            'country': data['nearest_area'][0]['country'][0]['value'],
-            'temp_c': current['temp_C'],
-            'feels_like_c': current['FeelsLikeC'],
-            'humidity': current['humidity'],
-            'wind_kph': current['windspeedKmph'],
-            'wind_dir': current['winddir16Point'],
-            'visibility_km': current['visibility'],
-            'uv_index': current['uvIndex'],
-            'condition': current['weatherDesc'][0]['value'],
-            'forecast': []
-        }
-
-        for day in data['weather'][:3]:
-            result['forecast'].append({
-                'date': day['date'],
-                'max_temp': day['maxtempC'],
-                'min_temp': day['mintempC'],
-                'condition': day['hourly'][0]['weatherDesc'][0]['value'],
-                'chance_of_rain': day['hourly'][0]['chanceofrain']
-            })
-
-        return result
-    except Exception as e:
-        return {'error': f'Failed to get weather: {str(e)}'}
+    return get_weather(city)
 
 
 def CheckEmail(max_unreads: int = 5):
