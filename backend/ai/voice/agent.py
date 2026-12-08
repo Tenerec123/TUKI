@@ -1,8 +1,6 @@
 import asyncio
 import contextlib
-import io
 import time
-import wave
 from typing import AsyncIterable, AsyncIterator
 
 from ...logic.conversations import edit_conversation_logic
@@ -12,24 +10,12 @@ from ...schemas import ConversationSchema, ConversationUpdate, MessageBase
 from ..chat import _db_format_new_messages, build_messages
 from ..stt import get_stt_provider, transcribe_stream_with_fallback
 from ..agent import openai_agent
-from .fast_path import route_fast_path
+from .fast_path import classify_with_jev, prefab_reply, regex_fast_path
 from ..config import get_model_config_for, AUDIO_SYSTEM_PROMPT
 from ..tools import ORCHESTRATOR_TOOL_SCHEMAS
-from ..tts import TTSSession, get_tts_provider, iter_wav_turns, TTSTurnEnd
+from ..tts import TTSSession, get_tts_provider, TTSTurnEnd
 from ..tts.sanitize import MarkdownSanitizer, sanitize_chunk_report, sanitize_stream_report
 from . import log as voicelog
-
-
-def _wav_duration_ms(wav_bytes: bytes) -> float:
-    """Return the playable duration of a WAV payload in ms.
-
-    Reads the container header only, so the cost does not depend on payload length.
-    """
-    try:
-        with wave.open(io.BytesIO(wav_bytes), "rb") as reader:
-            return reader.getnframes() / reader.getframerate() * 1000
-    except Exception:
-        return 0.0
 
 
 _WAKE_TOKENS = ("alexa", "rexa")
@@ -189,23 +175,23 @@ def _save_voice_turn(new_rows: list[MessageBase]) -> None:
 
 async def voice_agent_logic(
     stream: AsyncIterable[bytes],
-    streaming_path: bool = False,
     client_meta: dict | None = None,
 ) -> AsyncIterator[dict | bytes]:
-    """Stream the agent's reply. Supports both legacy WAV-per-turn and PCM streaming.
+    """Stream the agent's reply as raw PCM16.
 
-    Pipeline: STT (utterance) -> LLM streaming (openai_agent) -> markdown sanitizer -> sentence splitter -> duplex TTS session.
+    Pipeline: STT (utterance) -> route decision (regex fast path, then a
+    Jev-vs-LLM race) -> LLM streaming (openai_agent) -> markdown sanitizer
+    -> sentence splitter -> duplex TTS session.
+
+    Yields one dict {"type":"pcm_start","sample_rate":<int>} before the first
+    PCM chunk, then raw PCM16 bytes; an empty turn yields {"type": "end"}
+    instead. TTSTurnEnd markers are accounting only and never reach the wire.
 
     ``client_meta`` optionally carries the timestamp (perf_counter) at which the
     client stopped talking (the router records it when the end frame arrives,
     after the client's VAD trailing silence) and the client-reported lag. When
     present, the turn log's ``total``/``speech->audio`` measure the perceived
     timeline as ``t_client_stop - client_lag_ms/1000`` (true end of speech).
-
-    Paths:
-    - Legacy (streaming_path=False): yields bytes as WAV per turn via iter_wav_turns.
-    - Streaming (streaming_path=True): yields dict {"type":"pcm_start","sample_rate":<int>} before first PCM chunk,
-      then yields bytes chunks of raw PCM16. TTSTurnEnd markers are used for accounting/logging.
     """
     # Real-time streaming STT: the Deepgram WebSocket opens first, then each raw PCM16 (16 kHz mono) chunk is forwarded as it arrives. No WAV wrapper, no buffering.
     perf: dict = {"t_req": time.perf_counter()}
@@ -256,23 +242,42 @@ async def voice_agent_logic(
     perf["t_client_stop"] = meta.get("t_client_stop")
     perf["client_lag_ms"] = meta.get("client_lag_ms", 0)
 
-    if not transcription.strip():
-        # The socket was opened before STT; an empty turn must tear it down or it leaks.
+    # Stage 1 — regex fast path: decides written time/weather questions and
+    # the empty case (silence / wake-word false positive) locally, in a
+    # fraction of a millisecond, network-free.
+    perf["t_route_start"] = time.perf_counter()
+    quick = await regex_fast_path(transcription, perf)
+    perf["intent_ms"] = (time.perf_counter() - perf["t_route_start"]) * 1000
+
+    if quick == "":
+        # Empty fastpath (wake turn): the TTS socket was opened before STT,
+        # so it must be torn down here or it leaks.
         connect_task.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await connect_task
         with contextlib.suppress(Exception):
             await session.close()
         _print_empty_turn(perf)
-        if streaming_path:
-            yield {"type": "end"}
+        yield {"type": "end"}
         return
-    messages, conv_id = await asyncio.to_thread(get_history)
-    base_len = len(messages)
-    messages.append({'role': 'user', 'content': transcription})
 
-    perf["t_route_start"] = time.perf_counter()
-    route_task = asyncio.create_task(route_fast_path(transcription, perf))
+    if quick is not None:
+        perf["fast_path"] = True
+        perf["say_text"] = quick
+
+    # History is only needed on the LLM path.
+    messages: list = []
+    base_len = 0
+    conv_id = -1
+    jev_task: asyncio.Task | None = None
+    if quick is None:
+        # Stage 2 — the race: Jev starts first and flies while the history
+        # loads from the DB; the LLM starts right after. Whoever is ready
+        # first wins, resolved at the first spoken unit inside the producer.
+        jev_task = asyncio.create_task(asyncio.to_thread(classify_with_jev, transcription, perf))
+        messages, conv_id = await asyncio.to_thread(get_history)
+        base_len = len(messages)
+        messages.append({'role': 'user', 'content': transcription})
 
     async def push_turn(text: str) -> None:
         """Send one turn's text and ask for its audio.
@@ -287,22 +292,56 @@ async def voice_agent_logic(
         await session.push_text(text)
         await session.flush()
 
+    race_resolved = False
+
+    async def resolve_race() -> str | None:
+        """Resolve the Jev-vs-LLM race at the first spoken unit.
+
+        Returns the winning prefab reply when Jev decided first, or None when
+        the LLM unit that triggered this call should be spoken instead.
+        """
+        nonlocal race_resolved
+        race_resolved = True
+        if jev_task is None:
+            return None
+        perf["intent_ms"] = (time.perf_counter() - perf["t_route_start"]) * 1000
+        if not jev_task.done():
+            # A first LLM unit is already here: the LLM won the race.
+            jev_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await jev_task
+            return None
+        return await prefab_reply(jev_task.result())
+
+    async def first_unit_gate() -> str | None:
+        """Race gate before the first spoken unit (no-op once resolved)."""
+        if race_resolved or jev_task is None:
+            return None
+        winner = await resolve_race()
+        if winner is None:
+            return None
+        # Jev won: abort the LLM stream and drop its buffered text so the
+        # tail flush below cannot double-speak over the prefab.
+        with contextlib.suppress(Exception):
+            await agent_gen.aclose()
+        with contextlib.suppress(Exception):
+            sanitizer.flush()
+        perf["fast_path"] = True
+        perf["say_text"] = winner
+        return winner
+
     async def producer() -> None:
         """Consume LLM tokens, sanitizing and pushing each complete sentence."""
         pending: list[str] = []
         t_agent = time.perf_counter()
+        agent_gen = None
         try:
-            # Fast path checked INSIDE try: returning before it would skip the
-            # finally below and leave session.audio() waiting forever.
-            quick = await route_task
-            perf["intent_ms"] = (time.perf_counter() - perf["t_route_start"]) * 1000
             if quick is not None:
-                perf["fast_path"] = True
-                perf["say_text"] = quick
+                # Prefab fast path: the reply was already built upstream.
                 await push_turn(quick)
                 return
             orchestrator = get_model_config_for('orchestrator')
-            async for token in openai_agent(
+            agent_gen = openai_agent(
                 messages=messages,
                 model=orchestrator[2],
                 provider=orchestrator[1],
@@ -310,7 +349,8 @@ async def voice_agent_logic(
                 max_rounds=10,
                 tool_schemas=ORCHESTRATOR_TOOL_SCHEMAS,
                 conv_id=conv_id,
-            ):
+            )
+            async for token in agent_gen:
                 if isinstance(token, str):
                     # The agent yields the literal string 'ERROR_TOKEN' on failure.
                     voicelog.log(f"agent ! stream error token: {token}")
@@ -321,6 +361,10 @@ async def voice_agent_logic(
                     pending = sanitizer.release()
                     sanitize_chunk_report(sanitizer, force=True)
                     for unit in pending:
+                        winner = await first_unit_gate()
+                        if winner is not None:
+                            await push_turn(winner)
+                            break
                         await push_turn(unit)
                     continue
                 if token.get("type") != "agent":
@@ -331,6 +375,10 @@ async def voice_agent_logic(
                 pending = sanitizer.push(token.get("content", ""))
                 sanitize_chunk_report(sanitizer)
                 for unit in pending:
+                    winner = await first_unit_gate()
+                    if winner is not None:
+                        await push_turn(winner)
+                        break
                     await push_turn(unit)
         except Exception as exc:
             voicelog.log(f"agent ! error: {exc}")
@@ -339,11 +387,21 @@ async def voice_agent_logic(
                 pending = sanitizer.flush()
                 sanitize_chunk_report(sanitizer, force=True)
                 sanitize_stream_report(sanitizer)
-                for unit in pending:
-                    await push_turn(unit)
+                winner = await first_unit_gate()
+                if winner is not None:
+                    await push_turn(winner)
+                else:
+                    for unit in pending:
+                        await push_turn(unit)
             except Exception as exc:
                 voicelog.log(f"agent ! tail flush error: {exc}")
             finally:
+                # Nobody else owns the Jev arm: cancel it on every exit path
+                # or a disconnect leaves the call running detached.
+                if jev_task is not None:
+                    jev_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await jev_task
                 # The LLM may yield nothing and leave the handshake pending;
                 # close() can't kill it (it sees no _ws yet), so cancel it first
                 # or the started Deepgram socket/pump leaks.
@@ -355,59 +413,45 @@ async def voice_agent_logic(
 
     producer_task = asyncio.create_task(producer())
     try:
-        if streaming_path:
-            sent_pcm_start = False
-            async for item in session.audio():
-                if isinstance(item, TTSTurnEnd):
-                    stats["turns"] += 1
-                    # Per-turn detail is folded into the end-of-turn block.
-                    t_first_push = getattr(session, "t_first_push", None)
-                    if stats["turns"] == 1:
-                        stats["p1_audio"] = item.audio_ms
-                        if t_first_push is not None and getattr(session, "first_audio_s", None):
-                            try:
-                                stats["ttfb"] = (session.first_audio_s - t_first_push) * 1000
-                            except Exception:
-                                stats["ttfb"] = -1.0
-                    continue
-                if isinstance(item, bytes):
-                    if not sent_pcm_start:
-                        rate = session.sample_rate
-                        yield {"type": "pcm_start", "sample_rate": rate}
-                        sent_pcm_start = True
-                    nbytes = len(item)
-                    rate = session.sample_rate
-                    if rate > 0:
-                        audio_ms = nbytes / 2 / rate * 1000
-                    else:
-                        audio_ms = 0.0
-                    stats["bytes"] += nbytes
-                    stats["audio_ms"] += audio_ms
-                    if stats.get("first_audio") is None:
-                        stats["first_audio"] = time.perf_counter()
-                    yield item
-                    continue
-        else:
-            async for wav_bytes in iter_wav_turns(session):
-                audio_ms = _wav_duration_ms(wav_bytes)
-                nbytes = len(wav_bytes)
+        sent_pcm_start = False
+        async for item in session.audio():
+            if isinstance(item, TTSTurnEnd):
                 stats["turns"] += 1
-                stats["audio_ms"] += audio_ms
-                stats["bytes"] += nbytes
+                # Per-turn detail is folded into the end-of-turn block.
+                t_first_push = getattr(session, "t_first_push", None)
                 if stats["turns"] == 1:
-                    stats["first_audio"] = time.perf_counter()
-                    stats["p1_audio"] = audio_ms
-                    t_first_push = getattr(session, "t_first_push", None)
+                    stats["p1_audio"] = item.audio_ms
                     if t_first_push is not None and getattr(session, "first_audio_s", None):
                         try:
                             stats["ttfb"] = (session.first_audio_s - t_first_push) * 1000
                         except Exception:
                             stats["ttfb"] = -1.0
-                yield wav_bytes
+                continue
+            if isinstance(item, bytes):
+                if not sent_pcm_start:
+                    rate = session.sample_rate
+                    yield {"type": "pcm_start", "sample_rate": rate}
+                    sent_pcm_start = True
+                nbytes = len(item)
+                rate = session.sample_rate
+                if rate > 0:
+                    audio_ms = nbytes / 2 / rate * 1000
+                else:
+                    audio_ms = 0.0
+                stats["bytes"] += nbytes
+                stats["audio_ms"] += audio_ms
+                if stats.get("first_audio") is None:
+                    stats["first_audio"] = time.perf_counter()
+                yield item
+                continue
     finally:
         producer_task.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await producer_task
+        if jev_task is not None:
+            jev_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await jev_task
         with contextlib.suppress(Exception):
             await session.close()
         # Persist the turn even when the stream ended early (error/disconnect):

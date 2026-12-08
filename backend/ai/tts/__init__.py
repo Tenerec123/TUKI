@@ -5,7 +5,6 @@ from .base import (
     TTSProvider,
     TTSStreamProvider,
     TTSTurnEnd,
-    iter_wav_turns,
 )
 from .deepgram import DeepgramTTSProvider
 from .openrouter import OpenRouterTTSProvider
@@ -266,5 +265,4 @@ __all__ = [
     "TTSTurnEnd",
     "get_available_tts_providers",
     "get_tts_provider",
-    "iter_wav_turns",
 ]

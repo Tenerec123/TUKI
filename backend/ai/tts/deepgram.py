@@ -163,7 +163,7 @@ class DeepgramTTTSession(TTSSession):
                 self._pump.cancel()
             if self._flush_task is not None and not self._flush_task.done():
                 self._flush_task.cancel()
-            # The end-of-stream sentinel MUST be emitted even when start() failed and there is no reader task to put it: without it a connect failure leaves iter_wav_turns() awaiting an empty queue forever, so the request HANGS instead of returning an error. put_nowait cannot block here.
+            # The end-of-stream sentinel MUST be emitted even when start() failed and there is no reader task to put it: without it a connect failure leaves the streaming consumer awaiting an empty queue forever, so the request HANGS instead of returning an error. put_nowait cannot block here.
             self._queue.put_nowait(None)
 
     # --- duplex surface -----------------------------------------------------

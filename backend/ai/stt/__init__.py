@@ -7,7 +7,6 @@ from .openrouter import OpenRouterSTTProvider
 from .deepgram import DeepgramSTTProvider
 from ..config import get_model_config_for
 from ..credentials import get_provider_key
-from ..voice import log as voicelog
 
 _PROVIDERS = {
     "openrouter": OpenRouterSTTProvider,
@@ -26,28 +25,6 @@ def _is_configured(provider_name: str) -> bool:
 def get_available_stt_providers() -> list[str]:
     """Return selectable STT providers, in the default preference order."""
     return [name for name in ("deepgram", "openrouter") if _is_configured(name)]
-
-
-def _transcript_ok(transcript: object) -> bool:
-    """A transcript attempt only counts when it produced real text."""
-    return isinstance(transcript, str) and bool(transcript.strip())
-
-
-def _raise_no_transcript(names: list[str], last_error: Exception | None):
-    """Every configured provider failed or returned no text.
-
-    Give callers (chat HTTP answer, wake error event) an actionable message
-    instead of an empty transcript that would be sent to the LLM as the
-    user's prompt (S10).
-    """
-    message = (
-        "No STT provider produced a transcript "
-        f"(tried: {', '.join(names)})"
-    )
-    if last_error is not None:
-        message = f"{message}; last provider error: {last_error}"
-    voicelog.log(f"stt ! {message}")
-    raise ValueError(message)
 
 
 def _provider_order(provider_name: str | None) -> list[str]:
@@ -80,27 +57,25 @@ async def transcribe_with_fallback(
     provider_name: str | None = None,
     **kwargs,
 ) -> str:
-    """Transcribe batch audio, retrying once with the other configured provider.
+    """Transcribe batch audio, falling back to the next provider only on error.
 
-    An empty transcript is a failed attempt, not a success: the alternate
-    provider is tried before giving up with a clear error (S10).
+    An empty/whitespace transcript is a VALID result and is returned as-is;
+    only an exception (network, bad key, provider error) retries with the
+    next configured provider.
     """
-    last_error: Exception | None = None
-    returned_empty = False
     names = _provider_order(provider_name)
+    if not names:
+        raise ValueError("No STT provider is configured")
+    last_error: Exception | None = None
     for name in names:
         try:
             transcript = await get_stt_provider(name).transcribe(audio_data, **kwargs)
         except Exception as exc:
             last_error = exc
             continue
-        if _transcript_ok(transcript):
-            return transcript
-        returned_empty = True
-    if not returned_empty:
-        # Preserve the original contract: surface the provider's own error.
-        raise last_error or ValueError("No STT provider is configured")
-    _raise_no_transcript(names, last_error)
+        return transcript or ""
+    # Preserve the original contract: surface the provider's own error.
+    raise last_error or ValueError("No STT provider is configured")
 
 
 async def transcribe_stream_with_fallback(
@@ -109,7 +84,13 @@ async def transcribe_stream_with_fallback(
     selected_provider: STTProvider | None = None,
     **kwargs,
 ) -> str:
-    """Transcribe live audio while retaining a WAV-safe fallback copy."""
+    """Transcribe live audio, falling back to the next provider only on error.
+
+    An empty/whitespace transcript is a VALID result and is returned as-is;
+    only an exception retries with the next configured provider. A failed
+    streaming provider may have stopped consuming the source — the source
+    is drained so the fallback receives the complete utterance.
+    """
     buffered: list[bytes] = []
 
     async def recording_chunks() -> AsyncIterable[bytes]:
@@ -118,8 +99,11 @@ async def transcribe_stream_with_fallback(
                 buffered.append(chunk)
                 yield chunk
 
-    last_error: Exception | None = None
-    source_consumed = False
+    async def drain_source() -> None:
+        async for chunk in chunks:
+            if chunk:
+                buffered.append(chunk)
+
     try:
         names = _provider_order(provider_name)
     except Exception:
@@ -129,15 +113,14 @@ async def transcribe_stream_with_fallback(
     if selected_provider is not None:
         names = [names[0], *[name for name in names[1:] if name != names[0]]]
     providers = zip(names, [selected_provider] + [None] * len(names)) if selected_provider else ((name, None) for name in names)
-    returned_empty = False
+    source_consumed = False
+    last_error: Exception | None = None
     for name, supplied_provider in providers:
         provider = supplied_provider or get_stt_provider(name)
         try:
             if name == "openrouter":
                 if not source_consumed:
-                    async for chunk in chunks:
-                        if chunk:
-                            buffered.append(chunk)
+                    await drain_source()
                     source_consumed = True
                 transcript = await provider.transcribe(
                     _pcm16_wav(b"".join(buffered)),
@@ -153,28 +136,13 @@ async def transcribe_stream_with_fallback(
                 transcript = await provider.transcribe_stream(stream, **kwargs)
         except Exception as exc:
             last_error = exc
-            # A failed streaming provider may have stopped consuming the source.
-            # Drain it so the fallback receives the complete utterance.
             if not source_consumed:
-                async for chunk in chunks:
-                    if chunk:
-                        buffered.append(chunk)
+                await drain_source()
                 source_consumed = True
             continue
-        if _transcript_ok(transcript):
-            return transcript
-        returned_empty = True
-        # An empty success consumes no more source; make sure the fallback
-        # receives the complete utterance.
-        if not source_consumed:
-            async for chunk in chunks:
-                if chunk:
-                    buffered.append(chunk)
-            source_consumed = True
-    if not returned_empty:
-        # Preserve the original contract: surface the provider's own error.
-        raise last_error or ValueError("No STT provider is configured")
-    _raise_no_transcript(names, last_error)
+        return transcript or ""
+    # Preserve the original contract: surface the provider's own error.
+    raise last_error or ValueError("No STT provider is configured")
 
 
 async def _buffered_chunks(chunks: list[bytes]):

@@ -9,7 +9,6 @@ confidence floor) and the never-raise degradation to "other".
 import asyncio
 import json
 import sys
-import types
 import urllib.request
 from pathlib import Path
 
@@ -66,38 +65,38 @@ _JEVPATH_PHRASE = "cuenta me un chiste"
 
 def test_classify_time_key(monkeypatch):
     _patch_jev(monkeypatch, _intent_payload("time", 0.9))
-    assert vr._classify(_JEVPATH_PHRASE) == "time"
+    assert vr.classify_with_jev(_JEVPATH_PHRASE) == "time"
 
 
 def test_classify_weather_key(monkeypatch):
     _patch_jev(monkeypatch, _intent_payload("weather", 0.99))
-    assert vr._classify(_JEVPATH_PHRASE) == "weather"
+    assert vr.classify_with_jev(_JEVPATH_PHRASE) == "weather"
 
 
 def test_classify_other_key(monkeypatch):
     _patch_jev(monkeypatch, _intent_payload("other", 0.9))
-    assert vr._classify(_JEVPATH_PHRASE) == "other"
+    assert vr.classify_with_jev(_JEVPATH_PHRASE) == "other"
 
 
 def test_classify_accepts_index_form(monkeypatch):
     # Jev may answer with the criteria index instead of the key string.
     _patch_jev(monkeypatch, _intent_payload(1, 0.9))
-    assert vr._classify(_JEVPATH_PHRASE) == "weather"
+    assert vr.classify_with_jev(_JEVPATH_PHRASE) == "weather"
 
 
 def test_classify_accepts_string_digit_index(monkeypatch):
     _patch_jev(monkeypatch, _intent_payload("0", 0.9))
-    assert vr._classify(_JEVPATH_PHRASE) == "time"
+    assert vr.classify_with_jev(_JEVPATH_PHRASE) == "time"
 
 
 def test_classify_low_confidence_falls_back_to_other(monkeypatch):
     _patch_jev(monkeypatch, _intent_payload("time", 0.2))
-    assert vr._classify("algo ambiguo") == "other"
+    assert vr.classify_with_jev("algo ambiguo") == "other"
 
 
 def test_classify_missing_confidence_is_accepted(monkeypatch):
     _patch_jev(monkeypatch, _intent_payload("time"))
-    assert vr._classify(_JEVPATH_PHRASE) == "time"
+    assert vr.classify_with_jev(_JEVPATH_PHRASE) == "time"
 
 
 def test_classify_network_error_returns_other(monkeypatch):
@@ -106,7 +105,7 @@ def test_classify_network_error_returns_other(monkeypatch):
         raise OSError("timed out")
 
     monkeypatch.setattr(vr.urllib.request, "urlopen", boom)
-    assert vr._classify(_JEVPATH_PHRASE) == "other"
+    assert vr.classify_with_jev(_JEVPATH_PHRASE) == "other"
 
 
 def test_classify_missing_api_key_returns_other(monkeypatch):
@@ -114,12 +113,12 @@ def test_classify_missing_api_key_returns_other(monkeypatch):
         raise ValueError("API key is not configured")
 
     monkeypatch.setattr(vr, "get_provider_key", missing_key)
-    assert vr._classify(_JEVPATH_PHRASE) == "other"
+    assert vr.classify_with_jev(_JEVPATH_PHRASE) == "other"
 
 
 def test_classify_malformed_response_returns_other(monkeypatch):
     _patch_jev(monkeypatch, {"unexpected": "shape"})
-    assert vr._classify(_JEVPATH_PHRASE) == "other"
+    assert vr.classify_with_jev(_JEVPATH_PHRASE) == "other"
 
 
 # --- _quick_intent: local pre-classifier -------------------------------------
@@ -203,28 +202,23 @@ def test_quick_intent_empty_returns_none():
 # --- _classify: local short-circuit ------------------------------------------
 
 
-def test_classify_short_circuits_before_network(monkeypatch):
-
+def test_regex_fast_path_short_circuits_before_network(monkeypatch):
+    # Stage 1 owns obvious time questions: Jev must never run for them.
     def boom(request, timeout=None):
-        raise AssertionError("urlopen must NOT be called for a quick intent")
+        raise AssertionError("Jev must NOT be called for a regex-decided phrase")
 
     monkeypatch.setattr(vr.urllib.request, "urlopen", boom)
-    info: dict = {}
-    assert vr._classify("que hora es", info) == "time"
-    assert info["intent"] == "time"
-    assert info["confidence"] == 1.0
+    reply = asyncio.run(vr.regex_fast_path("que hora es"))
+    assert reply is not None and reply.startswith("Son las")
 
 
-def test_classify_short_circuits_weather_before_network(monkeypatch):
-
+def test_regex_fast_path_weather_short_circuits_before_network(monkeypatch):
     def boom(request, timeout=None):
-        raise AssertionError("urlopen must NOT be called for a quick intent")
+        raise AssertionError("Jev must NOT be called for a regex-decided phrase")
 
     monkeypatch.setattr(vr.urllib.request, "urlopen", boom)
-    info: dict = {}
-    assert vr._classify("que tiempo hace", info) == "weather"
-    assert info["intent"] == "weather"
-    assert info["confidence"] == 1.0
+    monkeypatch.setattr(vr, "_prefab_weather", lambda: "fake weather sentence")
+    assert asyncio.run(vr.regex_fast_path("que tiempo hace")) == "fake weather sentence"
 
 
 def test_classify_calls_network_for_non_matching(monkeypatch):
@@ -235,7 +229,7 @@ def test_classify_calls_network_for_non_matching(monkeypatch):
         return _FakeJevResponse(_intent_payload("other", 0.9))
 
     monkeypatch.setattr(vr.urllib.request, "urlopen", fake)
-    assert vr._classify("cuenta me un chiste") == "other"
+    assert vr.classify_with_jev("cuenta me un chiste") == "other"
     assert called, "a non-matching transcript must still reach Jev"
 
 
@@ -246,7 +240,7 @@ def test_classify_never_raises_on_network_error_non_matching(monkeypatch):
 
     monkeypatch.setattr(vr.urllib.request, "urlopen", boom)
     info: dict = {}
-    assert vr._classify("cuenta me un chiste", info) == "other"
+    assert vr.classify_with_jev("cuenta me un chiste", info) == "other"
     assert info["intent"] == "other"
 
 
@@ -259,20 +253,10 @@ def test_prefab_time_is_a_spoken_sentence():
     assert text.startswith("Son las")
 
 
-def _stub_weather_module(monkeypatch, weather_fn):
-    # tools.read imports DB/yfinance at module level; a stub keeps the test
-    # hermetic and still exercises the lazy import inside _prefab_weather.
-    stub = types.ModuleType("backend.ai.tools.read")
-    stub.Weather = weather_fn
-    monkeypatch.setitem(sys.modules, "backend.ai.tools.read", stub)
-
-
 def test_prefab_weather_formats_the_dict(monkeypatch):
-    _stub_weather_module(
-        monkeypatch,
-        lambda city=None: {
-            "city": "Madrid", "temp_c": "21", "condition": "Sunny", "feels_like_c": "20",
-        },
+    monkeypatch.setattr(
+        vr, "get_weather",
+        lambda: {"city": "Madrid", "temp_c": "21", "condition": "Sunny", "feels_like_c": "20"},
     )
     text = vr._prefab_weather()
     assert "Madrid" in text
@@ -281,32 +265,154 @@ def test_prefab_weather_formats_the_dict(monkeypatch):
 
 
 def test_prefab_weather_error_dict_returns_spoken_error(monkeypatch):
-    _stub_weather_module(monkeypatch, lambda city=None: {"error": "boom"})
+    monkeypatch.setattr(vr, "get_weather", lambda: {"error": "boom"})
     text = vr._prefab_weather()
     assert isinstance(text, str) and text.strip()
     assert "error" not in text.lower()  # spoken sentence, not the raw dict text
 
 
-# --- route_fast_path ---------------------------------------------------------
+def test_regex_fast_path_empty_transcript_is_an_empty_decision():
+    # The empty fastpath: silence and whitespace-only transcripts return
+    # "" (a decision), never None (which would reach Jev/LLM).
+    assert asyncio.run(vr.regex_fast_path("")) == ""
+    assert asyncio.run(vr.regex_fast_path("   ")) == ""
 
 
-def test_route_fast_path_time_returns_prefab(monkeypatch):
-    monkeypatch.setattr(vr, "_classify", lambda transcript, info=None: "time")
-    reply = asyncio.run(vr.route_fast_path("que hora es"))
+# --- the Jev-vs-LLM race ------------------------------------------------------
+
+
+class _RaceSTT:
+    async def transcribe(self, audio, **kwargs):
+        return "algo ambiguo"
+
+    async def transcribe_stream(self, chunks, **kwargs):
+        return "algo ambiguo"
+
+
+def _race_turn(monkeypatch, jev, agent_tokens):
+    """Run one voice turn with an undecided transcript and scripted racers.
+
+    ``jev`` is the intent classify_with_jev returns (or a callable doing it,
+    possibly slowly). Returns (tts_pushes, yielded_items).
+    """
+    from backend.ai import stt as stt_pkg
+    from backend.ai.voice import agent as va
+
+    monkeypatch.setattr(stt_pkg, "get_available_stt_providers", lambda: ["deepgram"])
+    monkeypatch.setattr(
+        stt_pkg, "get_model_config_for",
+        lambda usage: ["stt", "deepgram", "nova-2", None],
+    )
+    monkeypatch.setattr(va, "get_stt_provider", lambda name=None: _RaceSTT())
+    monkeypatch.setattr(va, "classify_with_jev", jev)
+    monkeypatch.setattr(va, "get_history", lambda: ([{"role": "system", "content": "s"}], -1))
+    monkeypatch.setattr(va, "_save_voice_turn", lambda rows: None)
+
+    async def fake_agent(**_kwargs):
+        # Let the Jev arm's to_thread finish first when it is scripted to
+        # win: without this delay the fake token beats the thread roundtrip
+        # and the LLM legitimately wins the race.
+        await asyncio.sleep(0.05)
+        for token in agent_tokens:
+            yield token
+
+    monkeypatch.setattr(va, "openai_agent", fake_agent)
+
+    pushed: list[str] = []
+
+    class _RaceTTS:
+        sample_rate = 24000
+
+        async def start(self):
+            pass
+
+        async def push_text(self, text):
+            pushed.append(text)
+
+        async def flush(self):
+            pass
+
+        async def clear(self):
+            pass
+
+        async def close(self):
+            pass
+
+        def report(self):
+            pass
+
+        async def audio(self):
+            while not pushed:
+                await asyncio.sleep(0.005)
+            return
+            yield  # unreachable: makes this an async generator
+
+    monkeypatch.setattr(
+        va, "get_tts_provider",
+        lambda: type("P", (), {"session": staticmethod(lambda: _RaceTTS())})(),
+    )
+
+    async def collect():
+        return [item async for item in va.voice_agent_logic(_FakePCMStream())]
+
+    items = asyncio.run(asyncio.wait_for(collect(), timeout=5.0))
+    return pushed, items
+
+
+def test_jev_wins_the_race_before_the_first_llm_unit(monkeypatch):
+    pushed, items = _race_turn(
+        monkeypatch,
+        jev=lambda transcript, info: "time",
+        agent_tokens=[{"type": "agent", "content": "respuesta"}],
+    )
+    assert pushed and pushed[0].startswith("Son las")
+    assert not any(isinstance(item, bytes) for item in items)
+
+
+def test_jev_other_loses_the_race_and_the_llm_text_is_spoken(monkeypatch):
+    pushed, _ = _race_turn(
+        monkeypatch,
+        jev=lambda transcript, info: "other",
+        agent_tokens=[{"type": "agent", "content": "respuesta"}],
+    )
+    assert pushed == ["respuesta"]
+
+
+def test_slow_jev_loses_the_race_to_a_ready_llm_unit(monkeypatch):
+    import time as time_mod
+
+    def slow_jev(transcript, info):
+        time_mod.sleep(0.3)
+        return "time"
+
+    pushed, _ = _race_turn(
+        monkeypatch,
+        jev=slow_jev,
+        agent_tokens=[{"type": "agent", "content": "respuesta"}],
+    )
+    assert pushed == ["respuesta"]
+
+
+# --- regex_fast_path ---------------------------------------------------------
+
+
+def test_regex_fast_path_time_returns_prefab(monkeypatch):
+    monkeypatch.setattr(vr, "classify_with_jev", lambda transcript, info=None: "time")
+    reply = asyncio.run(vr.regex_fast_path("que hora es"))
     assert reply is not None
     assert reply.startswith("Son las")
 
 
-def test_route_fast_path_weather_returns_prefab(monkeypatch):
-    monkeypatch.setattr(vr, "_classify", lambda transcript, info=None: "weather")
+def test_regex_fast_path_weather_returns_prefab(monkeypatch):
+    monkeypatch.setattr(vr, "classify_with_jev", lambda transcript, info=None: "weather")
     monkeypatch.setattr(vr, "_prefab_weather", lambda: "fake weather sentence")
-    reply = asyncio.run(vr.route_fast_path("que tiempo hace"))
+    reply = asyncio.run(vr.regex_fast_path("que tiempo hace"))
     assert reply == "fake weather sentence"
 
 
-def test_route_fast_path_other_returns_none(monkeypatch):
-    monkeypatch.setattr(vr, "_classify", lambda transcript, info=None: "other")
-    assert asyncio.run(vr.route_fast_path("cuenta me un chiste")) is None
+def test_regex_fast_path_other_returns_none(monkeypatch):
+    monkeypatch.setattr(vr, "classify_with_jev", lambda transcript, info=None: "other")
+    assert asyncio.run(vr.regex_fast_path("cuenta me un chiste")) is None
 
 
 # --- empty transcript short-circuit in voice_agent ---------------------------
@@ -320,11 +426,10 @@ class _FakePCMStream:
         return self
 
 
-# S10: a transcription that returns "" is now a FAILED attempt (the wrapper
-# raises so the alternate provider is tried and, ultimately, the wake client
-# gets an error instead of an empty turn). The graceful end below still covers
-# the wake-word-only turn: STT returns text, but stripping the wake word
-# leaves nothing for the LLM.
+# S10: an empty transcript is a VALID result (silence is not an error), and
+# the empty fastpath turns it into a graceful end frame. The case below is
+# the wake-word-only turn: STT returns "alexa", stripping the wake word
+# leaves nothing, and the turn ends without any model call.
 def test_wake_word_only_transcript_yields_end_and_no_audio(monkeypatch):
     from backend.ai import stt as stt_pkg
     from backend.ai.voice import agent as va
@@ -367,7 +472,7 @@ def test_wake_word_only_transcript_yields_end_and_no_audio(monkeypatch):
     monkeypatch.setattr(va, "get_tts_provider", lambda: _Provider())
 
     async def collect():
-        return [item async for item in va.voice_agent_logic(_FakePCMStream(), streaming_path=True)]
+        return [item async for item in va.voice_agent_logic(_FakePCMStream())]
 
     res = asyncio.run(asyncio.wait_for(collect(), timeout=5.0))
     assert res == [{"type": "end"}]
@@ -378,10 +483,10 @@ def test_wake_word_only_transcript_yields_end_and_no_audio(monkeypatch):
 # --- _strip_wake_word (defense in depth) -------------------------------------
 
 
-def test_all_providers_empty_or_failed_reaches_wake_as_error(monkeypatch):
-    # S10 wake path: when every provider fails or returns no text, the
-    # ValueError propagates out of voice_agent_logic; the voice WebSocket
-    # already converts it into {"type": "error", ...} for the client.
+def test_all_providers_empty_yields_graceful_end_not_an_error(monkeypatch):
+    # S10 wake path, new contract: silence (every provider returns no text)
+    # is a valid result handled by the empty fastpath — a graceful
+    # {"type": "end"} frame, no model call, no DB write, no error frame.
     from backend.ai import stt as stt_pkg
     from backend.ai.voice import agent as va
 
@@ -428,10 +533,11 @@ def test_all_providers_empty_or_failed_reaches_wake_as_error(monkeypatch):
     monkeypatch.setattr(va, "get_tts_provider", lambda: _Provider())
 
     async def collect():
-        return [item async for item in va.voice_agent_logic(_FakePCMStream(), streaming_path=True)]
+        return [item async for item in va.voice_agent_logic(_FakePCMStream())]
 
-    with pytest.raises(ValueError, match="No STT provider produced a transcript"):
-        asyncio.run(asyncio.wait_for(collect(), timeout=5.0))
+    res = asyncio.run(asyncio.wait_for(collect(), timeout=5.0))
+    assert res == [{"type": "end"}]
+    assert not any(isinstance(item, bytes) for item in res)
 
 
 def test_stt_provider_error_tears_down_tts_connect_and_session_once(monkeypatch):
@@ -498,7 +604,7 @@ def test_stt_provider_error_tears_down_tts_connect_and_session_once(monkeypatch)
     monkeypatch.setattr(va, "get_tts_provider", lambda: _FakeTTSProvider())
 
     async def collect():
-        return [item async for item in va.voice_agent_logic(_FakePCMStream(), streaming_path=True)]
+        return [item async for item in va.voice_agent_logic(_FakePCMStream())]
 
     with pytest.raises(RuntimeError) as excinfo:
         asyncio.run(asyncio.wait_for(collect(), timeout=5.0))

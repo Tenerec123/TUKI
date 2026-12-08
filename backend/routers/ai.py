@@ -68,16 +68,11 @@ async def stt_conversion(file: UploadFile = File(...)):
 async def voice_agent_ws(websocket: WebSocket):
     """Stream an utterance over WebSocket: binary PCM16 frames in, audio out.
 
-    Protocol:
-    - Legacy (no query param): returns WAV per turn (binary frames).
-    - Streaming (?proto=2): returns JSON pcm_start frame, then binary PCM16 frames, ends on socket close.
+    Protocol: one JSON pcm_start frame (with the sample rate) before the
+    first chunk, then raw binary PCM16 frames until the socket closes.
     """
     await websocket.accept()
     print("[voice-agent-ws] WebSocket accepted")
-
-    # Check protocol version from query params
-    query_params = websocket.query_params
-    use_proto2 = query_params.get("proto") == "2"
 
     # The end frame marks when the CLIENT stopped talking (after its VAD
     # trailing silence) - the anchor the user actually feels. Passed down so the
@@ -114,7 +109,7 @@ async def voice_agent_ws(websocket: WebSocket):
                     return
 
     try:
-        async for item in voice_agent_logic(audio_chunks(), streaming_path=use_proto2, client_meta=client_meta):
+        async for item in voice_agent_logic(audio_chunks(), client_meta=client_meta):
             if isinstance(item, dict):
                 await websocket.send_json(item)
             elif isinstance(item, bytes):
