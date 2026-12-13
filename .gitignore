@@ -72,3 +72,6 @@ draft/
 
 # Runtime-downloaded wake word models (python scripts/download_wake_models.py)
 frontend/models/
+
+# Local-only firmware with real WiFi credentials — never push
+firmware/esp32_voice_satellite/
