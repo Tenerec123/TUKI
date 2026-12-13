@@ -1,3 +1,5 @@
+import asyncio
+
 import pytest
 from sqlalchemy import MetaData
 
@@ -13,7 +15,8 @@ finally:
 
 
 @pytest.mark.parametrize("request_fails", [False, True])
-def test_jev_failure_degrades_to_other(monkeypatch, request_fails) -> None:
+def test_jev_failure_skips_fast_path(monkeypatch, request_fails) -> None:
+    monkeypatch.setattr(fast_path, "_quick_intent", lambda transcript: None)
     if request_fails:
         monkeypatch.setattr(fast_path, "get_provider_key", lambda provider: "configured")
         monkeypatch.setattr(
@@ -33,6 +36,6 @@ def test_jev_failure_degrades_to_other(monkeypatch, request_fails) -> None:
             lambda *args, **kwargs: pytest.fail("must not request Jev without an OpenRouter key"),
         )
 
-    # A failed Jev arm must never raise: the race treats it as "other"
-    # and the LLM wins.
-    assert fast_path.classify_with_jev("what should I write?") == "other"
+    result = asyncio.run(fast_path.route_fast_path("what should I write?"))
+
+    assert result is None

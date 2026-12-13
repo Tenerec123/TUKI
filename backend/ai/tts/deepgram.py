@@ -27,12 +27,12 @@ import websockets
 
 from ..voice import log as voicelog
 from ..credentials import get_provider_key
-from .base import TTSSession, TTSStreamProvider, TTSTurnEnd
+from .base import TTSSession, TTSProvider, TTSTurnEnd
 
 DEEPGRAM_TTS_WS_URL = "wss://api.deepgram.com/v1/speak"
 
 # Argentine Spanish: the user is Rioplatense. Overridable without a code change.
-DEFAULT_VOICE = os.environ.get("TTS_DEEPGRAM_VOICE", "aura-2-antonia-es")
+DEFAULT_VOICE = os.environ.get("TTS_DEEPGRAM_VOICE", "aura-2-olivia-es")
 
 AUDIO_SAMPLE_RATE = 24000
 
@@ -124,7 +124,7 @@ class DeepgramTTTSession(TTSSession):
         voicelog.debug(f"connecting {url}", source="tts")
 
         t0 = time.perf_counter()
-        self._ws = await websockets.connect(url, additional_headers=headers)
+        self._ws = await websockets.connect(url, additional_headers=headers, ping_interval=10.0, ping_timeout=5.0)
         self.connect_ms = (time.perf_counter() - t0) * 1000
         voicelog.debug(
             f"connected voice={self._voice} rate={self._sample_rate} "
@@ -142,7 +142,7 @@ class DeepgramTTTSession(TTSSession):
                 await self._ws.send(json.dumps({"type": "Close"}))
                 # Deepgram drains what it has buffered before the socket goes away, and this is the only chance to get the tail of the last sentence. Ten seconds covers a normal reply; a larger backlog is reported, not silently cut.
                 try:
-                    await asyncio.wait_for(asyncio.shield(self._pump), timeout=10.0)
+                    await asyncio.wait_for(asyncio.shield(self._pump), timeout=20.0)
                 except asyncio.TimeoutError:
                     voicelog.log(
                         "tts ! close timed out with audio still buffered; "
@@ -163,7 +163,7 @@ class DeepgramTTTSession(TTSSession):
                 self._pump.cancel()
             if self._flush_task is not None and not self._flush_task.done():
                 self._flush_task.cancel()
-            # The end-of-stream sentinel MUST be emitted even when start() failed and there is no reader task to put it: without it a connect failure leaves the streaming consumer awaiting an empty queue forever, so the request HANGS instead of returning an error. put_nowait cannot block here.
+            # The end-of-stream sentinel MUST be emitted even when start() failed and there is no reader task to put it: without it a connect failure leaves iter_wav_turns() awaiting an empty queue forever, so the request HANGS instead of returning an error. put_nowait cannot block here.
             self._queue.put_nowait(None)
 
     # --- duplex surface -----------------------------------------------------
@@ -282,7 +282,6 @@ class DeepgramTTTSession(TTSSession):
             voicelog.log(f"tts ! read error: {exc}")
         finally:
             await self._queue.put(None)
-
     async def _handle_event(self, raw: str) -> None:
         try:
             data = json.loads(raw)
@@ -349,7 +348,7 @@ class DeepgramTTTSession(TTSSession):
         voicelog.debug(f"unhandled event type={msg_type}", source="tts")
 
 
-class DeepgramTTSProvider(TTSStreamProvider):
+class DeepgramTTSProvider(TTSProvider):
     """Streaming TTS provider backed by Deepgram Aura over a WebSocket."""
 
     def __init__(

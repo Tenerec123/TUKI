@@ -2,8 +2,14 @@
 
 import json
 import os
+import time
 import urllib.parse
 import urllib.request
+
+# In-process cache (deploy perf work, Dec 2026): avoids repeated cold
+# external calls on the hot voice fast path.
+_WEATHER_CACHE: dict[str, tuple[float, dict]] = {}
+_WEATHER_CACHE_TTL = 600.0  # seconds
 
 
 def get_weather(city: str | None = None) -> dict:
@@ -17,6 +23,12 @@ def get_weather(city: str | None = None) -> dict:
         city = os.environ.get('WEATHER_DEFAULT_CITY', '')
         if not city:
             return {'error': 'No city specified and WEATHER_DEFAULT_CITY not set in .env'}
+
+    cache_key = city
+    now = time.time()
+    cached = _WEATHER_CACHE.get(cache_key)
+    if cached is not None and (now - cached[0]) < _WEATHER_CACHE_TTL:
+        return cached[1]
 
     try:
         encoded = urllib.parse.quote(city)
@@ -48,6 +60,8 @@ def get_weather(city: str | None = None) -> dict:
                 'chance_of_rain': day['hourly'][0]['chanceofrain']
             })
 
+        if not (isinstance(result, dict) and "error" in result):
+            _WEATHER_CACHE[cache_key] = (time.time(), result)
         return result
     except Exception as e:
         return {'error': f'Failed to get weather: {str(e)}'}

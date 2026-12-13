@@ -3,17 +3,18 @@ from typing import AsyncIterator
 from .base import (
     TTSSession,
     TTSProvider,
-    TTSStreamProvider,
     TTSTurnEnd,
+    iter_wav_turns,
 )
 from .deepgram import DeepgramTTSProvider
 from .openrouter import OpenRouterTTSProvider
 from ..config import get_app_setting
 from ..credentials import ProviderCredentialError, get_provider_key
+from ..voice import log as voicelog
 
 _PROVIDERS = {
-    "deepgram": DeepgramTTSProvider,
     "openrouter": OpenRouterTTSProvider,
+    "deepgram": DeepgramTTSProvider,
 }
 
 
@@ -42,7 +43,7 @@ class FailoverTTSProvider(TTSProvider):
 
 
 class FailoverTTSSession(TTSSession):
-    """Keep a turn retryable until its selected session emits audio."""
+    """Keep a turn retryable until its first audio byte reaches the consumer."""
 
     def __init__(
         self,
@@ -64,6 +65,16 @@ class FailoverTTSSession(TTSSession):
     @property
     def sample_rate(self) -> int:
         return self._active.sample_rate
+
+    @property
+    def t_first_push(self):
+        """Delegate to the active provider so the voice pipeline can measure TTFB."""
+        return getattr(self._active, "t_first_push", None)
+
+    @property
+    def first_audio_s(self):
+        """Delegate to the active provider so the voice pipeline can measure TTFB."""
+        return getattr(self._active, "first_audio_s", None)
 
     async def _switch(self, error: Exception, flush_turns: bool = False) -> None:
         if self._fallback_used or self._turn_has_audio:
@@ -107,9 +118,6 @@ class FailoverTTSSession(TTSSession):
             await self._active.flush()
         except Exception as error:
             await self._switch(error, flush_turns=True)
-        # Keep the turn until audio() observes TTSTurnEnd. A successful flush
-        # only requests synthesis; it does not prove that the turn was delivered.
-        self._turn_has_audio = False
 
     def _retire_marked_turns(self, marker: TTSTurnEnd) -> None:
         """Remove every queued turn represented by one provider marker."""
@@ -138,131 +146,121 @@ class FailoverTTSSession(TTSSession):
             await self._active.clear()
 
     async def audio(self) -> AsyncIterator[bytes | TTSTurnEnd]:
-        """Emit only complete turns, retrying an interrupted provider read.
+        """Stream provider bytes as they arrive; retry only unheard turns.
 
-        Provider bytes remain private until their ``TTSTurnEnd`` arrives. This
-        makes a reader error or an early EOF transactional: partial primary
-        audio is discarded and the buffered sentence is replayed once through
-        the fallback session.
+        Bytes are forwarded immediately so first audio is not held behind
+        full-sentence synthesis. A turn stays retryable only until its first
+        byte reaches the consumer: a failure before that replays the buffered
+        sentence once through the fallback session; a failure after partial
+        audio cannot be replayed without repeating heard audio, so the turn is
+        closed with a synthetic marker and the stream ends gracefully instead.
         """
-        buffered = bytearray()
+        markers_forwarded = 0
         while True:
             active = self._active
             try:
                 async for item in active.audio():
                     if isinstance(item, bytes):
-                        buffered.extend(item)
+                        self._turn_has_audio = True
+                        yield item
                         continue
                     if isinstance(item, TTSTurnEnd):
-                        if buffered:
-                            yield bytes(buffered)
-                            buffered.clear()
                         self._retire_marked_turns(item)
                         self._turn_has_audio = True
                         yield item
+                        markers_forwarded += 1
                         self._turn_has_audio = False
                 if self._closed:
-                    if buffered:
-                        yield bytes(buffered)
                     return
-                if not buffered and not self._pending_turns and not self._current_turn:
+                if not self._pending_turns and not self._current_turn:
                     return
                 error = RuntimeError(
                     f"{getattr(active, '__class__', type(active)).__name__} "
                     "ended before the TTS turn marker"
                 )
-                if not self._fallback_used:
-                    await self._switch(error, flush_turns=True)
-                else:
-                    raise error
-                buffered.clear()
-                continue
-            except Exception as error:
+            except Exception as exc:
                 if self._closed:
                     raise
-                if not buffered and not self._pending_turns and not self._current_turn:
+                if not self._pending_turns and not self._current_turn:
                     raise
-                if not self._fallback_used:
-                    await self._switch(error, flush_turns=True)
-                else:
-                    raise
-                buffered.clear()
+                # ``except ... as`` deletes its name when the clause ends, but
+                # the shared handling below still needs the exception.
+                error = exc
+            if self._turn_has_audio:
+                # Partial audio already reached the consumer: unrecoverable.
+                # Close the in-flight turn with a synthetic marker instead of
+                # replaying heard audio, and end the reply gracefully.
+                in_flight = self._pending_turns[-1] if self._pending_turns else self._current_turn
+                turn_chars = sum(len(text) for text in in_flight) if in_flight else 0
+                synthetic = TTSTurnEnd(index=markers_forwarded + 1, chars=turn_chars, audio_ms=0.0)
+                self._retire_marked_turns(synthetic)
+                self._turn_has_audio = False
+                voicelog.log(
+                    "tts ! stream failed after partial audio; "
+                    "ending the reply gracefully"
+                )
+                yield synthetic
+                return
+            if not self._fallback_used:
+                await self._switch(error, flush_turns=True)
+                continue
+            raise error
 
     async def close(self) -> None:
         self._closed = True
         await self._active.close()
 
 
-def _is_configured(provider_name: str) -> bool:
+def _has_tts_key(provider_name: str) -> bool:
     try:
         get_provider_key(provider_name)
-    except Exception:
+    except ProviderCredentialError:
         return False
     return True
 
 
-def get_available_tts_providers() -> list[str]:
-    """Return selectable TTS providers, in the default preference order."""
-    return [name for name in _PROVIDERS if _is_configured(name)]
+def get_tts_provider(provider_name: str | None = None) -> TTSProvider:
+    """Return the configured TTS provider with a key-backed failover.
 
-
-def _provider_order(provider_name: str | None) -> list[str]:
-    """Preference order: the picked provider first, then configured alternatives.
-
-    An explicit ``provider_name`` is the operator's choice — a missing key
-    raises instead of silently switching. With no pick, the ``tts_provider``
-    app setting counts only when its key exists (a stale setting degrades
-    to the default order); unknown names always raise.
+    Deepgram is the default when available; OpenRouter is the fallback. The
+    ``tts_provider`` application setting may prefer either configured provider.
     """
+    explicitly_requested = provider_name is not None
     if provider_name is None:
-        provider_name = get_app_setting("tts_provider")
-        if provider_name is not None and not _is_configured(provider_name):
-            provider_name = None
+        provider_name = get_app_setting('tts_provider')
+    if provider_name is not None and not explicitly_requested and not _has_tts_key(provider_name):
+        provider_name = None
     if provider_name is None:
-        return [name for name in _PROVIDERS if _is_configured(name)]
-    if provider_name not in _PROVIDERS:
+        provider_name = "deepgram" if _has_tts_key("deepgram") else "openrouter"
+
+    provider_cls = _PROVIDERS.get(provider_name)
+    if provider_cls is None:
         raise ValueError(
             f"Unknown TTS provider '{provider_name}'. "
             f"Available providers: {', '.join(sorted(_PROVIDERS))}"
         )
-    if not _is_configured(provider_name):
+    if not _has_tts_key(provider_name):
         raise ProviderCredentialError(
             f'API key for provider "{provider_name}" is not configured'
         )
-    return [provider_name, *[
-        name for name in _PROVIDERS
-        if name != provider_name and _is_configured(name)
-    ]]
 
-
-def get_tts_provider(provider_name: str | None = None) -> TTSProvider:
-    """Return the configured TTS provider, with failover when a second one is keyed.
-
-    The primary honors the explicit pick or the ``tts_provider`` app
-    setting; when another configured provider exists, the returned provider
-    wraps both so a mid-session failure switches without losing the turn.
-    """
-    order = _provider_order(provider_name)
-    if not order:
-        raise ValueError("No TTS provider is configured")
-    if len(order) == 1:
-        return _PROVIDERS[order[0]]()
-    primary_name, fallback_name = order[0], order[1]
+    other_name = "openrouter" if provider_name == "deepgram" else "deepgram"
+    if not _has_tts_key(other_name):
+        return provider_cls()
     return FailoverTTSProvider(
-        primary_name,
-        _PROVIDERS[primary_name](),
-        fallback_name,
-        _PROVIDERS[fallback_name](),
+        provider_name,
+        provider_cls(),
+        other_name,
+        _PROVIDERS[other_name](),
     )
 
 
 __all__ = [
+    "get_tts_provider",
     "FailoverTTSProvider",
     "FailoverTTSSession",
     "TTSSession",
     "TTSProvider",
-    "TTSStreamProvider",
     "TTSTurnEnd",
-    "get_available_tts_providers",
-    "get_tts_provider",
+    "iter_wav_turns",
 ]

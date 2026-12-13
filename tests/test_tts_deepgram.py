@@ -22,6 +22,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from backend.ai.tts.base import iter_wav_turns
 from backend.ai.tts import deepgram as deepgram_module
 from backend.ai.tts.deepgram import (
     FLUSH_LIMIT_PER_WINDOW,
@@ -158,13 +159,11 @@ def _stub_streaming_pipeline(monkeypatch, va, audio_items, sample_rate=24000):
         lambda usage: [usage, "openrouter", "test-model", None],
     )
 
-    # The undecided transcript reaches the Jev arm of the race; a real
-    # classify_with_jev would make an HTTPS call when the OpenRouter key is
-    # configured in the database. Keep these tests hermetic.
-    async def fake_regex_fast_path(transcript, info=None):
+    # The Jev fast-path router would make a real HTTPS call when the
+    # OpenRouter key is configured in the database; keep these tests hermetic.
+    async def fake_route_fast_path(transcript, info=None):
         return None
-    monkeypatch.setattr(va, "regex_fast_path", fake_regex_fast_path)
-    monkeypatch.setattr(va, "classify_with_jev", lambda transcript, info: "other")
+    monkeypatch.setattr(va, "route_fast_path", fake_route_fast_path)
 
     class FakeTTSProvider:
         def session(self):
@@ -175,7 +174,7 @@ def _stub_streaming_pipeline(monkeypatch, va, audio_items, sample_rate=24000):
 
 
 async def _collect_streaming(va):
-    return [item async for item in va.voice_agent_logic(FakePCMStream())]
+    return [item async for item in va.voice_agent_logic(FakePCMStream(), streaming_path=True)]
 
 
 def test_pcm_chunks_forwarded_unbuffered(monkeypatch):
@@ -227,17 +226,22 @@ def test_pcm_marker_accounting_pins_turns_and_first_audio(monkeypatch):
     assert stats["bytes"] == len(chunk1) + len(chunk2)
 
 
-def test_voice_ws_always_streams_pcm(monkeypatch):
-    """The wire is the streaming contract only: pcm_start JSON, then raw PCM."""
+def test_voice_ws_dispatches_frames_by_proto(monkeypatch):
+    """?proto=2 prepends the JSON pcm_start; without it only binary WAV frames
+    may go on the wire (the legacy contract)."""
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from backend.routers import ai as ai_router
 
+    wav_payload = b"RIFF\x24\x00\x00\x00WAVEfmt"
     pcm_payload = b"\x01\x00\x02\x00"
 
-    async def fake_logic(stream, client_meta=None):
-        yield {"type": "pcm_start", "sample_rate": 24000}
-        yield pcm_payload
+    async def fake_logic(stream, streaming_path=False, client_meta=None, **kwargs):
+        if streaming_path:
+            yield {"type": "pcm_start", "sample_rate": 24000}
+            yield pcm_payload
+        else:
+            yield wav_payload
 
     monkeypatch.setattr(ai_router, "voice_agent_logic", fake_logic)
     app = FastAPI()
@@ -253,11 +257,15 @@ def test_voice_ws_always_streams_pcm(monkeypatch):
 
     with TestClient(app) as client:
         with client.websocket_connect("/api/ai/voice-agent-ws") as ws:
+            legacy = drain(ws)
+        assert legacy == [{"type": "websocket.send", "bytes": wav_payload}]
+
+        with client.websocket_connect("/api/ai/voice-agent-ws?proto=2") as ws:
             streaming = drain(ws)
-    assert streaming[0]["type"] == "websocket.send"
-    assert json.loads(streaming[0]["text"]) == {"type": "pcm_start", "sample_rate": 24000}
-    assert streaming[1] == {"type": "websocket.send", "bytes": pcm_payload}
-    assert len(streaming) == 2
+        assert streaming[0]["type"] == "websocket.send"
+        assert json.loads(streaming[0]["text"]) == {"type": "pcm_start", "sample_rate": 24000}
+        assert streaming[1] == {"type": "websocket.send", "bytes": pcm_payload}
+        assert len(streaming) == 2
 
 
 def test_close_without_start_terminates_the_consumer():
@@ -284,6 +292,19 @@ def test_close_is_idempotent_and_yields_no_duplicate_sentinels():
     assert asyncio.run(asyncio.wait_for(scenario(), timeout=5.0)) == []
 
 
+def test_iter_wav_turns_ends_on_a_failed_start():
+    """The full consumer path must terminate without a live connection."""
+    session = DeepgramTTTSession()
+
+    async def scenario():
+        tasks = [asyncio.create_task(session.close())]
+        payloads = [p async for p in iter_wav_turns(session)]
+        await asyncio.gather(*tasks)
+        return payloads
+
+    assert asyncio.run(asyncio.wait_for(scenario(), timeout=5.0)) == []
+
+
 def test_fallback_close_without_start_terminates_the_consumer():
     session = OpenRouterTTTSession()
 
@@ -303,6 +324,36 @@ def test_flush_before_start_raises_instead_of_attribute_error():
 
     with pytest.raises(RuntimeError, match="before start"):
         asyncio.run(asyncio.wait_for(scenario(), timeout=5.0))
+
+
+def test_turn_marker_splits_turns_into_separate_wavs():
+    """Marker handling is what the browser contract depends on."""
+    from backend.ai.tts.base import TTSTurnEnd, wav_bytes
+
+    class FakeSession:
+        """Minimal session: audio() ends by returning, never by yielding None."""
+
+        def __init__(self):
+            self.items = [
+                b"\x01\x00" * 100, TTSTurnEnd(index=1, chars=3, audio_ms=2.0),
+                b"\x02\x00" * 200, TTSTurnEnd(index=2, chars=4, audio_ms=4.0),
+            ]
+
+        @property
+        def sample_rate(self) -> int:
+            return 24000
+
+        async def audio(self):
+            for item in self.items:
+                yield item
+
+    async def scenario():
+        return [p async for p in iter_wav_turns(FakeSession())]
+
+    payloads = asyncio.run(scenario())
+    assert len(payloads) == 2, "each turn must be one self-contained WAV"
+    for payload in payloads:
+        assert payload[:4] == b"RIFF", "each frame needs its own WAV header"
 
 
 # --- flush budget -------------------------------------------------------------
