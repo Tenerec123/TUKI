@@ -306,7 +306,7 @@ def _race_turn(monkeypatch, jev, agent_tokens):
     monkeypatch.setattr(va, "get_stt_provider", lambda name=None: _RaceSTT())
     monkeypatch.setattr(va, "classify_with_jev", jev)
     monkeypatch.setattr(va, "get_history", lambda: ([{"role": "system", "content": "s"}], -1))
-    monkeypatch.setattr(va, "_save_voice_turn", lambda rows: None)
+    monkeypatch.setattr(va, "save_voice_turn", lambda rows: None)
 
     async def fake_agent(**_kwargs):
         # Let the Jev arm's to_thread finish first when it is scripted to

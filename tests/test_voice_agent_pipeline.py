@@ -101,7 +101,7 @@ def _turn(monkeypatch, transcript, agent_tokens, audio_items=None, wait_for=1):
     monkeypatch.setattr(va, "get_history", fake_history)
 
     saved: list = []
-    monkeypatch.setattr(va, "_save_voice_turn", lambda rows: saved.append(rows))
+    monkeypatch.setattr(va, "save_voice_turn", lambda rows: saved.append(rows))
 
     async def fake_agent(**kwargs):
         messages = kwargs.get("messages")

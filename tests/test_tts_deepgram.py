@@ -213,7 +213,7 @@ def test_pcm_marker_accounting_pins_turns_and_first_audio(monkeypatch):
     ])
     captured: list[dict] = []
     monkeypatch.setattr(
-        va, "_print_voice_summary",
+        va, "print_voice_summary",
         lambda perf, stats, session: captured.append(dict(stats)),
     )
 
