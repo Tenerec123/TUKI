@@ -12,11 +12,36 @@ _create_all = sqlalchemy.MetaData.create_all
 sqlalchemy.MetaData.create_all = lambda self, bind=None, **kwargs: None
 from backend.ai import stt
 from backend.ai.stt import deepgram as deepgram_stt
+from backend.ai.stt.base import STTProvider, STTStreamProvider
 from backend.routers import ai as ai_router
 sqlalchemy.MetaData.create_all = _create_all
 
 
-class _Provider:
+class _Provider(STTProvider):
+    """Batch-only fake, the OpenRouter shape."""
+
+    def __init__(self, name, result=None, error=None):
+        self.name = name
+        self.result = result
+        self.error = error
+        self.calls = []
+
+    async def transcribe(self, audio_data, **kwargs):
+        self.calls.append((audio_data, kwargs))
+        if self.error:
+            raise self.error
+        return self.result
+
+
+class _FailBatchProvider(_Provider):
+    async def transcribe(self, audio_data, **kwargs):
+        self.calls.append((audio_data, kwargs))
+        raise RuntimeError("down")
+
+
+class _CollectStreamProvider(STTStreamProvider):
+    """Stream-capable fake, the Deepgram shape."""
+
     def __init__(self, name, result=None, error=None):
         self.name = name
         self.result = result
@@ -30,29 +55,21 @@ class _Provider:
         return self.result
 
     async def transcribe_stream(self, chunks, **kwargs):
-        self.calls.append((chunks, kwargs))
+        audio = b"".join([chunk async for chunk in chunks])
+        self.calls.append((audio, kwargs))
         if self.error:
             raise self.error
         return self.result
 
 
-class _FailBatchProvider(_Provider):
-    async def transcribe(self, audio_data, **kwargs):
-        self.calls.append((audio_data, kwargs))
-        raise RuntimeError("down")
-
-
-class _CollectStreamProvider(_Provider):
-    async def transcribe_stream(self, chunks, **kwargs):
-        audio = b"".join([chunk async for chunk in chunks])
-        self.calls.append((audio, kwargs))
-        return self.result
-
-
-class _FailAfterFirstChunk(_Provider):
+class _FailAfterFirstChunk(STTStreamProvider):
     def __init__(self, name, source_exhausted):
-        super().__init__(name)
+        self.name = name
         self.source_exhausted = source_exhausted
+        self.calls = []
+
+    async def transcribe(self, audio_data, **kwargs):
+        raise RuntimeError("down")
 
     async def transcribe_stream(self, chunks, **kwargs):
         self.calls.append((chunks, kwargs))
@@ -196,70 +213,61 @@ def test_deepgram_transcript_after_error_is_kept(monkeypatch):
     assert asyncio.run(provider.transcribe_stream(_pcm_chunks())) == "hola"
 
 
-def test_batch_empty_transcript_falls_back_to_other_provider(monkeypatch):
+def test_batch_empty_transcript_is_returned_without_retry(monkeypatch):
+    # New contract: an empty transcript is a valid result. Do not retry with
+    # another provider; return it as-is so the caller (and the frontend) decide.
     first = _Provider("deepgram", result="")
     second = _Provider("openrouter", result="hola")
     monkeypatch.setattr(stt, "get_stt_provider", lambda name: {"deepgram": first, "openrouter": second}[name])
     monkeypatch.setattr(stt, "get_available_stt_providers", lambda: ["deepgram", "openrouter"])
-    assert asyncio.run(stt.transcribe_with_fallback(b"audio", provider_name="deepgram")) == "hola"
-    assert len(first.calls) == 1 and len(second.calls) == 1
+    assert asyncio.run(stt.transcribe_with_fallback(b"audio", provider_name="deepgram")) == ""
+    assert len(first.calls) == 1
+    assert len(second.calls) == 0
 
 
-def test_batch_whitespace_only_transcript_falls_back(monkeypatch):
+def test_batch_whitespace_only_transcript_is_returned_without_retry(monkeypatch):
     first = _Provider("deepgram", result="   ")
     second = _Provider("openrouter", result="hola")
     monkeypatch.setattr(stt, "get_stt_provider", lambda name: {"deepgram": first, "openrouter": second}[name])
     monkeypatch.setattr(stt, "get_available_stt_providers", lambda: ["deepgram", "openrouter"])
-    assert asyncio.run(stt.transcribe_with_fallback(b"audio", provider_name="deepgram")) == "hola"
+    assert asyncio.run(stt.transcribe_with_fallback(b"audio", provider_name="deepgram")) == "   "
+    assert len(first.calls) == 1
+    assert len(second.calls) == 0
 
 
-def test_stream_empty_transcript_falls_back_to_openrouter_wav(monkeypatch):
-    first = _Provider("deepgram", result="")
-    second = _Provider("openrouter", result="hola")
-    monkeypatch.setattr(stt, "get_stt_provider", lambda name: {"deepgram": first, "openrouter": second}[name])
-    monkeypatch.setattr(stt, "get_available_stt_providers", lambda: ["deepgram", "openrouter"])
-
-    async def chunks():
-        yield b"one"
-        yield b"two"
-
-    assert asyncio.run(stt.transcribe_stream_with_fallback(chunks(), provider_name="deepgram")) == "hola"
-    assert len(second.calls) == 1
-    audio_data, kwargs = second.calls[0]
-    assert kwargs["content_type"] == "audio/wav"
-    with wave.open(io.BytesIO(audio_data), "rb") as wav_file:
-        assert wav_file.readframes(wav_file.getnframes()) == b"onetwo"
-
-
-def test_batch_all_providers_empty_or_error_raises_clear_error(monkeypatch):
+def test_batch_empty_transcript_wins_over_later_provider_error(monkeypatch):
+    # An empty result from the first provider is a valid result: the later
+    # provider (even if it would have errored) is never reached.
     first = _Provider("deepgram", result="   ")
     second = _Provider("openrouter", error=RuntimeError("quota exceeded"))
     monkeypatch.setattr(stt, "get_stt_provider", lambda name: {"deepgram": first, "openrouter": second}[name])
     monkeypatch.setattr(stt, "get_available_stt_providers", lambda: ["deepgram", "openrouter"])
-    with pytest.raises(ValueError, match="deepgram, openrouter"):
-        asyncio.run(stt.transcribe_with_fallback(b"audio", provider_name="deepgram"))
+    assert asyncio.run(stt.transcribe_with_fallback(b"audio", provider_name="deepgram")) == "   "
+    assert len(first.calls) == 1
+    assert len(second.calls) == 0
 
 
-def test_stream_all_providers_empty_raises_clear_error(monkeypatch):
-    first = _Provider("deepgram", result="")
-    second = _Provider("openrouter", result="")
+def test_stream_empty_transcript_is_returned_without_retry(monkeypatch):
+    first = _CollectStreamProvider("deepgram", result="")
+    second = _Provider("openrouter", result="hola")
     monkeypatch.setattr(stt, "get_stt_provider", lambda name: {"deepgram": first, "openrouter": second}[name])
     monkeypatch.setattr(stt, "get_available_stt_providers", lambda: ["deepgram", "openrouter"])
 
     async def chunks():
         yield b"one"
 
-    with pytest.raises(ValueError, match="No STT provider produced a transcript"):
-        asyncio.run(stt.transcribe_stream_with_fallback(chunks(), provider_name="deepgram"))
+    assert asyncio.run(stt.transcribe_stream_with_fallback(chunks(), provider_name="deepgram")) == ""
+    assert len(first.calls) == 1
+    assert len(second.calls) == 0
 
 
-def test_batch_only_provider_error_keeps_underlying_error(monkeypatch):
-    # One configured provider whose request fails must still surface its own
-    # error (matching the previous contract); no empty-success path involved.
+def test_batch_only_provider_error_raises_no_transcript(monkeypatch):
+    # Opción 2: a total failure never surfaces the underlying provider error;
+    # it raises NoTranscriptError instead.
     first = _Provider("deepgram", error=RuntimeError("socket died"))
     monkeypatch.setattr(stt, "get_stt_provider", lambda name: first)
     monkeypatch.setattr(stt, "get_available_stt_providers", lambda: ["deepgram"])
-    with pytest.raises(RuntimeError, match="socket died"):
+    with pytest.raises(stt.NoTranscriptError):
         asyncio.run(stt.transcribe_with_fallback(b"audio", provider_name="deepgram"))
 
 
@@ -289,8 +297,10 @@ def test_chat_stt_router_normalizes_browser_mime_and_returns_text(monkeypatch):
 
 
 def test_chat_stt_router_returns_empty_when_no_speech_detected(monkeypatch):
+    # New contract: an empty transcript is a valid result, so the provider
+    # (and transcribe_with_fallback) return "" instead of raising.
     async def empty_transcribe(audio, **kwargs):
-        raise ValueError("No STT provider produced a transcript (tried: deepgram, openrouter)")
+        return ""
 
     monkeypatch.setattr(ai_router, "transcribe_with_fallback", empty_transcribe)
     result = asyncio.run(ai_router.stt_conversion(_FakeUpload("audio/ogg")))

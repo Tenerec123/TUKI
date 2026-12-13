@@ -1,15 +1,12 @@
 from ..schemas import Prompt
 from fastapi import APIRouter, UploadFile, File, HTTPException, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
-from ..ai.stt import transcribe_with_fallback, get_stt_provider
+from ..ai.stt import transcribe_with_fallback, preconnect_stt
 from ..ai.tts import get_tts_provider
 from ..ai.stream_manager import stream_manager
 from ..ai.chat import chat_persistence_wrapper
-from ..ai.agent import openai_agent
 from ..ai.voice.agent import voice_agent_logic
 from ..ai.voice.debug import audio_stats, dump_turn_audio
-from ..ai.config import get_model_config, AUDIO_SYSTEM_PROMPT
-from ..ai.tools import ALL_TOOL_SCHEMAS
 import asyncio
 import json
 import time
@@ -44,8 +41,6 @@ async def stop_streaming(conv_id: int):
 @router.post('/stt')
 async def stt_conversion(file: UploadFile = File(...)):
     audio_data = await file.read()
-    # Browsers upload MediaRecorder blobs as "audio/ogg; codecs=opus": keep
-    # only the base MIME so providers infer the container correctly.
     content_type = (file.content_type or "audio/ogg").split(";", 1)[0].strip() or "audio/ogg"
     try:
         result_text = await transcribe_with_fallback(
@@ -53,16 +48,7 @@ async def stt_conversion(file: UploadFile = File(...)):
             content_type=content_type,
         )
     except Exception as exc:
-        # A real provider failure (bad key, network, etc.) is still an error.
-        if "No STT provider produced a transcript" not in str(exc):
-            raise HTTPException(
-                status_code=502,
-                detail=f"Audio transcription failed: {exc}",
-            ) from exc
-        # No speech was detected: this is not a failure, just "nothing heard".
-        # Return an empty transcript so the frontend can show a friendly
-        # message instead of sending an empty prompt to the LLM.
-        return ""
+        raise HTTPException(status_code=502, detail=f"Audio transcription failed: {exc}") from exc
     return result_text
 
 
@@ -108,16 +94,9 @@ async def voice_agent_ws(websocket: WebSocket):
             start_data = None
     if start_data and start_data.get("type") == "start":
         try:
-            from backend.ai.stt.deepgram import DeepgramSTTProvider
-
-            stt_provider = get_stt_provider()
-            if isinstance(stt_provider, DeepgramSTTProvider):
-                try:
-                    preopened_stt = await asyncio.wait_for(
-                        stt_provider.preconnect(language="es", raw_pcm=True), timeout=2.0
-                    )
-                except Exception:
-                    preopened_stt = None
+            preopened_stt = await asyncio.wait_for(
+                preconnect_stt(language="es"), timeout=2.0
+            )
         except Exception as exc:
             print(f"[voice-agent-ws] stt preconnect failed: {exc}")
             preopened_stt = None

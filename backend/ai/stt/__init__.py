@@ -2,16 +2,20 @@ from collections.abc import AsyncIterable
 import io
 import wave
 
-from .base import STTProvider
+from .base import STTProvider, STTStreamProvider
 from .openrouter import OpenRouterSTTProvider
 from .deepgram import DeepgramSTTProvider
 from ..config import get_model_config_for
 from ..credentials import get_provider_key
-from ..voice import log as voicelog
 
+class NoTranscriptError(ValueError):
+    '''Raised when every configured provider fails.'''
+
+# Registry of STT providers. Dict order is the default preference order; the
+# provider configured in model_config is tried first when it is available.
 _PROVIDERS = {
-    "openrouter": OpenRouterSTTProvider,
     "deepgram": DeepgramSTTProvider,
+    "openrouter": OpenRouterSTTProvider,
 }
 
 
@@ -25,30 +29,7 @@ def _is_configured(provider_name: str) -> bool:
 
 def get_available_stt_providers() -> list[str]:
     """Return selectable STT providers, in the default preference order."""
-    return [name for name in ("deepgram", "openrouter") if _is_configured(name)]
-
-
-def _transcript_ok(transcript: object) -> bool:
-    """A transcript attempt only counts when it produced real text."""
-    return isinstance(transcript, str) and bool(transcript.strip())
-
-
-def _raise_no_transcript(names: list[str], last_error: Exception | None):
-    """Every configured provider failed or returned no text.
-
-    Give callers (chat HTTP answer, wake error event) an actionable message
-    instead of an empty transcript that would be sent to the LLM as the
-    user's prompt (S10).
-    """
-    message = (
-        "No STT provider produced a transcript "
-        f"(tried: {', '.join(names)})"
-    )
-    if last_error is not None:
-        message = f"{message}; last provider error: {last_error}"
-    voicelog.log(f"stt ! {message}")
-    raise ValueError(message)
-
+    return [name for name in _PROVIDERS if _is_configured(name)]
 
 def _provider_order(provider_name: str | None) -> list[str]:
     available = get_available_stt_providers()
@@ -75,42 +56,67 @@ def get_stt_provider(provider_name: str | None = None) -> STTProvider:
     return _PROVIDERS[order[0]]()
 
 
+async def preconnect_stt(provider_name: str | None = None, language: str = "es"):
+    """Open the preferred provider's connection ahead of an utterance.
+
+    Returns the open connection (the caller owns close) or None when the
+    provider has nothing worth pre-opening, so callers can call this
+    unconditionally. Raises like get_stt_provider when nothing is configured.
+    """
+    provider = get_stt_provider(provider_name)
+    if not isinstance(provider, STTStreamProvider):
+        return None
+    return await provider.preconnect(language=language)
+
+
 async def transcribe_with_fallback(
     audio_data: bytes,
     provider_name: str | None = None,
     **kwargs,
 ) -> str:
-    """Transcribe batch audio, retrying once with the other configured provider.
+    """Transcribe batch audio, falling back to the next provider only on error.
 
-    An empty transcript is a failed attempt, not a success: the alternate
-    provider is tried before giving up with a clear error (S10).
+    An empty/whitespace transcript is a valid result and is returned as-is;
+    only an exception (network, bad key, etc.) triggers a retry with the next
+    configured provider.
     """
-    last_error: Exception | None = None
-    returned_empty = False
     names = _provider_order(provider_name)
+
+    if not names:
+        raise ValueError("No STT provider is configured")
+
     for name in names:
         try:
             transcript = await get_stt_provider(name).transcribe(audio_data, **kwargs)
-        except Exception as exc:
-            last_error = exc
+            return transcript or ""
+        except Exception:
             continue
-        if _transcript_ok(transcript):
-            return transcript
-        returned_empty = True
-    if not returned_empty:
-        # Preserve the original contract: surface the provider's own error.
-        raise last_error or ValueError("No STT provider is configured")
-    _raise_no_transcript(names, last_error)
+
+    raise NoTranscriptError(f"All the configured providers ({', '.join(names)}) failed")
 
 
 async def transcribe_stream_with_fallback(
     chunks: AsyncIterable[bytes],
     provider_name: str | None = None,
-    selected_provider: STTProvider | None = None,
     preopened_ws=None,
+    timing: dict | None = None,
     **kwargs,
 ) -> str:
-    """Transcribe live audio while retaining a WAV-safe fallback copy."""
+    """Transcribe live audio, degrading batch-only providers to a buffered call.
+
+    Stream-capable providers receive the PCM16 chunks as they arrive; a
+    batch-only provider is degraded generically: the source is drained into
+    a buffer, wrapped in a WAV container, and transcribed in one request.
+
+    Args:
+        chunks: Raw PCM16 bytes (16 kHz mono).
+        provider_name: Preferred provider; None uses the configured one.
+        preopened_ws: Optional socket from preconnect_stt(); owned by this
+            call and passed only to stream providers.
+        timing: Optional dict filled with the successful provider's name and
+            phase timings when it reports them.
+        kwargs: Forwarded to the provider call (e.g. ``language``).
+    """
     buffered: list[bytes] = []
 
     async def recording_chunks() -> AsyncIterable[bytes]:
@@ -119,78 +125,49 @@ async def transcribe_stream_with_fallback(
                 buffered.append(chunk)
                 yield chunk
 
-    last_error: Exception | None = None
+    async def drain_source() -> None:
+        nonlocal source_consumed
+        async for chunk in chunks:
+            if chunk:
+                buffered.append(chunk)
+        source_consumed = True
+
+    names = _provider_order(provider_name)
     source_consumed = False
-    try:
-        names = _provider_order(provider_name)
-    except Exception:
-        if selected_provider is None:
-            raise
-        names = [provider_name or "deepgram"]
-    if selected_provider is not None:
-        names = [names[0], *[name for name in names[1:] if name != names[0]]]
-    providers = zip(names, [selected_provider] + [None] * len(names)) if selected_provider else ((name, None) for name in names)
-    returned_empty = False
-    for name, supplied_provider in providers:
-        provider = supplied_provider or get_stt_provider(name)
+    for name in names:
+        provider = get_stt_provider(name)
         try:
-            if name == "openrouter":
-                if not source_consumed:
-                    async for chunk in chunks:
-                        if chunk:
-                            buffered.append(chunk)
-                    source_consumed = True
-                transcript = await provider.transcribe(
-                    _pcm16_wav(b"".join(buffered)),
-                    content_type="audio/wav",
-                    **kwargs,
-                )
-            else:
+            if isinstance(provider, STTStreamProvider):
                 stream = (
                     _buffered_chunks(buffered)
                     if source_consumed
                     else recording_chunks()
                 )
-                # Pass a pre-opened socket only to providers that support it
-                # (Deepgram). Other providers (and fakes in tests) ignore it.
-                try:
-                    from .deepgram import DeepgramSTTProvider
-
-                    is_deepgram = isinstance(provider, DeepgramSTTProvider)
-                except Exception:
-                    is_deepgram = False
-                if is_deepgram:
-                    transcript = await provider.transcribe_stream(
-                        stream, preopened_ws=preopened_ws, **kwargs
-                    )
-                else:
-                    transcript = await provider.transcribe_stream(stream, **kwargs)
+                transcript = await provider.transcribe_stream(
+                    stream, preopened_ws=preopened_ws, **kwargs
+                )
+            else:
+                if not source_consumed:
+                    await drain_source()
+                transcript = await provider.transcribe(
+                    _pcm16_wav(b"".join(buffered)),
+                    content_type="audio/wav",
+                    **kwargs,
+                )
+            if timing is not None:
+                timing.clear()
+                timing["provider"] = name
+                timing.update(getattr(provider, "timing", {}) or {})
+            return transcript or ""
         except Exception as exc:
-            last_error = exc
+            # [stt-dbg] empty-transcript hunt: trace provider failures.
             print(f"[stt-dbg] provider {name} raised: {type(exc).__name__}: {exc}")
             # A failed streaming provider may have stopped consuming the source.
             # Drain it so the fallback receives the complete utterance.
             if not source_consumed:
-                async for chunk in chunks:
-                    if chunk:
-                        buffered.append(chunk)
-                source_consumed = True
-            continue
-        if _transcript_ok(transcript):
-            return transcript
-        returned_empty = True
-        print(f"[stt-dbg] provider {name} returned no text (timing={getattr(provider, 'timing', None)})")
-        # An empty success consumes no more source; make sure the fallback
-        # receives the complete utterance.
-        if not source_consumed:
-            async for chunk in chunks:
-                if chunk:
-                    buffered.append(chunk)
-            source_consumed = True
-    if not returned_empty:
-        # Preserve the original contract: surface the provider's own error.
-        raise last_error or ValueError("No STT provider is configured")
-    _raise_no_transcript(names, last_error)
+                await drain_source()
+
+    raise NoTranscriptError(f"All the configured providers ({', '.join(names)}) failed")
 
 
 async def _buffered_chunks(chunks: list[bytes]):
@@ -199,7 +176,7 @@ async def _buffered_chunks(chunks: list[bytes]):
 
 
 def _pcm16_wav(audio_data: bytes) -> bytes:
-    """Wrap mono 16 kHz PCM16 audio in the container OpenRouter expects."""
+    """Wrap mono 16 kHz PCM16 audio in the container batch providers expect."""
     output = io.BytesIO()
     with wave.open(output, "wb") as wav_file:
         wav_file.setnchannels(1)
@@ -212,6 +189,7 @@ def _pcm16_wav(audio_data: bytes) -> bytes:
 __all__ = [
     "get_available_stt_providers",
     "get_stt_provider",
+    "preconnect_stt",
     "transcribe_with_fallback",
     "transcribe_stream_with_fallback",
 ]

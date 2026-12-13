@@ -327,10 +327,15 @@ class _FakePCMStream:
 # leaves nothing for the LLM.
 def test_wake_word_only_transcript_yields_end_and_no_audio(monkeypatch):
     from backend.ai import stt as stt_pkg
+    from backend.ai.stt.base import STTStreamProvider
     from backend.ai.voice import agent as va
 
-    async def fake_transcribe_stream(stream, **kwargs):
-        return "alexa"
+    class _FakeStreamProvider(STTStreamProvider):
+        async def transcribe(self, audio, **kwargs):
+            return "alexa"
+
+        async def transcribe_stream(self, chunks, **kwargs):
+            return "alexa"
 
     # Fully hermetic: patch provider availability too, or a real environment
     # key would send this test's audio to a live provider.
@@ -342,13 +347,13 @@ def test_wake_word_only_transcript_yields_end_and_no_audio(monkeypatch):
         lambda usage: ["stt", "deepgram", "nova-2", None],
     )
     monkeypatch.setattr(
-        stt_pkg, "get_stt_provider",
-        lambda name: (_ for _ in ()).throw(AssertionError("no second provider")),
+        stt_pkg, "get_stt_provider", lambda name: _FakeStreamProvider()
     )
-    monkeypatch.setattr(
-        va, "get_stt_provider",
-        lambda name=None: type("P", (), {"transcribe_stream": staticmethod(fake_transcribe_stream)})(),
-    )
+
+    async def no_preconnect(provider_name=None, language="es"):
+        return None
+
+    monkeypatch.setattr(va, "preconnect_stt", no_preconnect)
 
     # The TTS socket now opens BEFORE STT, so the empty turn must close it.
     closed: list[bool] = []
@@ -378,31 +383,21 @@ def test_wake_word_only_transcript_yields_end_and_no_audio(monkeypatch):
 # --- _strip_wake_word (defense in depth) -------------------------------------
 
 
-def test_all_providers_empty_or_failed_reaches_wake_as_error(monkeypatch):
-    # S10 wake path: when every provider fails or returns no text, the
-    # ValueError propagates out of voice_agent_logic; the voice WebSocket
-    # already converts it into {"type": "error", ...} for the client.
+def test_all_providers_empty_yields_end_without_error(monkeypatch):
+    # New contract: an empty transcript is a valid result, so no error is
+    # raised. The empty turn tears down and emits an "end" marker instead.
     from backend.ai import stt as stt_pkg
+    from backend.ai.stt.base import STTStreamProvider
     from backend.ai.voice import agent as va
 
-    async def fake_transcribe_stream(stream):
-        return ""
+    class _Fake(STTStreamProvider):
+        async def transcribe(self, audio, **kwargs):
+            return ""
 
-    class _P:
         async def transcribe_stream(self, chunks, **kwargs):
             return ""
 
-    def fake_get_stt_provider(name):
-        class _Fake:
-            async def transcribe(self, audio, **kwargs):
-                return ""
-
-            async def transcribe_stream(self, chunks, **kwargs):
-                return ""
-
-        return _Fake()
-
-    monkeypatch.setattr(stt_pkg, "get_stt_provider", fake_get_stt_provider)
+    monkeypatch.setattr(stt_pkg, "get_stt_provider", lambda name: _Fake())
     monkeypatch.setattr(
         stt_pkg, "get_available_stt_providers",
         lambda: ["deepgram", "openrouter"],
@@ -411,9 +406,13 @@ def test_all_providers_empty_or_failed_reaches_wake_as_error(monkeypatch):
         stt_pkg, "get_model_config_for",
         lambda usage: ["stt", "deepgram", "nova-2", None],
     )
-    monkeypatch.setattr(va, "get_stt_provider", lambda name=None: _P())
 
-    # The TTS socket opens before STT; a failing STT never consumes its audio.
+    async def no_preconnect(provider_name=None, language="es"):
+        return None
+
+    monkeypatch.setattr(va, "preconnect_stt", no_preconnect)
+
+    # The TTS socket opens before STT; an empty turn tears it down.
     class _Session:
         async def start(self):
             pass
@@ -430,8 +429,8 @@ def test_all_providers_empty_or_failed_reaches_wake_as_error(monkeypatch):
     async def collect():
         return [item async for item in va.voice_agent_logic(_FakePCMStream(), streaming_path=True)]
 
-    with pytest.raises(ValueError, match="No STT provider produced a transcript"):
-        asyncio.run(asyncio.wait_for(collect(), timeout=5.0))
+    res = asyncio.run(asyncio.wait_for(collect(), timeout=5.0))
+    assert res == [{"type": "end"}]
 
 
 def test_stt_provider_error_tears_down_tts_connect_and_session_once(monkeypatch):
@@ -451,13 +450,14 @@ def test_stt_provider_error_tears_down_tts_connect_and_session_once(monkeypatch)
     sqlalchemy.MetaData.create_all = lambda self, bind=None, **_kwargs: None
     try:
         from backend.ai import stt as stt_pkg
+        from backend.ai.stt.base import STTStreamProvider
         from backend.ai.voice import agent as va
     finally:
         sqlalchemy.MetaData.create_all = _create_all
 
     original_error = RuntimeError("deepgram stream down")
 
-    class _FailingSTTProvider:
+    class _FailingSTTProvider(STTStreamProvider):
         async def transcribe_stream(self, chunks, **_kwargs):
             # One scheduling point first so the pre-STT TTS connect task is
             # already running when the provider fails, like a real network
@@ -494,18 +494,24 @@ def test_stt_provider_error_tears_down_tts_connect_and_session_once(monkeypatch)
         "get_model_config_for",
         lambda usage: ["stt", "deepgram", "nova-2", None],
     )
-    monkeypatch.setattr(va, "get_stt_provider", lambda name=None: _FailingSTTProvider())
+    monkeypatch.setattr(
+        stt_pkg, "get_stt_provider", lambda name: _FailingSTTProvider()
+    )
+
+    async def no_preconnect(provider_name=None, language="es"):
+        return None
+
+    monkeypatch.setattr(va, "preconnect_stt", no_preconnect)
     monkeypatch.setattr(va, "get_tts_provider", lambda: _FakeTTSProvider())
 
     async def collect():
         return [item async for item in va.voice_agent_logic(_FakePCMStream(), streaming_path=True)]
 
-    with pytest.raises(RuntimeError) as excinfo:
+    with pytest.raises(stt_pkg.NoTranscriptError):
         asyncio.run(asyncio.wait_for(collect(), timeout=5.0))
 
-    # The WebSocket route serializes whatever exception arrives, so it must be
-    # the provider's own error, not an unwrapped substitute.
-    assert excinfo.value is original_error
+    # The teardown contract still holds: the TTS socket opened before STT must
+    # be cancelled and closed exactly once on a total STT failure.
     assert start_calls == [True]
     assert cancelled_calls == [True], "the pending TTS connect task must be cancelled and joined"
     assert close_calls == [True], "session.close() must run exactly once"

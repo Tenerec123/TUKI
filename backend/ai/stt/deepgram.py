@@ -11,13 +11,13 @@ from websockets.exceptions import ConnectionClosed
 from ..voice import log as voicelog
 from ..config import get_model_config_for
 from ..credentials import get_provider_key
-from .base import STTProvider
+from .base import STTStreamProvider
 
 DEEPGRAM_WS_URL = "wss://api.deepgram.com/v1/listen"
 CHUNK_SIZE = 4096
 
 
-class DeepgramSTTProvider(STTProvider):
+class DeepgramSTTProvider(STTStreamProvider):
     """
     Supports both batch and  streaming transcription. For raw PCM16
     input, the encoding is declared via URL query parameters.
