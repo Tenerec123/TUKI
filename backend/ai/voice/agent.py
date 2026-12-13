@@ -5,19 +5,18 @@ import time
 import wave
 from typing import AsyncIterable, AsyncIterator
 
-from ...logic.conversations import edit_conversation_logic
-from ...logic.memory import get_or_create_memory_conversation, reset_if_stale
-from ...database import SessionLocal
-from ...schemas import ConversationSchema, ConversationUpdate, MessageBase
-from ..chat import _db_format_new_messages, build_messages
+from ...schemas import MessageBase
+from ..chat import _db_format_new_messages
 from ..stt import preconnect_stt, transcribe_stream_with_fallback
 from ..agent import openai_agent
 from .fast_path import route_fast_path
-from ..config import get_model_config_for, AUDIO_SYSTEM_PROMPT
+from ..config import get_model_config_for
 from ..tools import ORCHESTRATOR_TOOL_SCHEMAS
 from ..tts import TTSSession, get_tts_provider, iter_wav_turns, TTSTurnEnd
 from ..tts.sanitize import MarkdownSanitizer, sanitize_chunk_report, sanitize_stream_report
 from . import log as voicelog
+from .history import get_history, save_voice_turn
+from .reporting import print_empty_turn, print_voice_summary
 
 
 def _wav_duration_ms(wav_bytes: bytes) -> float:
@@ -53,138 +52,6 @@ def _strip_wake_word(transcript: str) -> str:
     return transcript
 
 
-def _perceived_anchor(perf: dict) -> float:
-    t_client_stop = perf.get("t_client_stop")
-    if t_client_stop is not None:
-        lag_s = perf.get("client_lag_ms", 0) or 0
-        try:
-            lag_s = float(lag_s) / 1000.0
-        except (TypeError, ValueError):
-            lag_s = 0.0
-        return t_client_stop - lag_s
-    return perf["t_req"]
-
-
-def _print_empty_turn(perf: dict) -> None:
-    """One-line block for a turn that produced no speech."""
-    anchor = _perceived_anchor(perf)
-    lag_ms = perf.get("client_lag_ms", 0) or 0
-    try:
-        lag_s = float(lag_ms) / 1000.0
-    except (TypeError, ValueError):
-        lag_s = 0.0
-    voicelog.log("---- turn ----")
-    voicelog.log('heard    ""')
-    if lag_s:
-        voicelog.log(f"vad      client wait {lag_s:.2f}s  [silence + queue drain]")
-    voicelog.log(f"total    {time.perf_counter() - anchor:.2f}s  (empty transcript)")
-
-
-def _print_voice_summary(perf: dict, stats: dict, session: TTSSession) -> None:
-    """Emit the per-turn block: one line per step, top-down, all durations in seconds.
-
-    ``perf`` durations are milliseconds except the raw perf_counter anchors
-    (``t_req``/``t_client_stop``/``first_audio``), which are seconds. The
-    perceived timeline anchors at ``t_client_stop`` (when the user stopped
-    talking) when the router provides it, else at ``t_req``.
-    """
-    t_end = time.perf_counter()
-    first = stats.get("first_audio")
-    anchor = _perceived_anchor(perf)
-    speech_to_audio = (first - anchor) if first is not None else None
-    timing = perf.get("stt_timing", {})
-    hidden = "yes" if perf.get("connect_overlapped") else "no"
-
-    lag_ms = perf.get("client_lag_ms", 0) or 0
-    try:
-        lag_s = float(lag_ms) / 1000.0
-    except (TypeError, ValueError):
-        lag_s = 0.0
-
-    voicelog.log("---- turn ----")
-    voicelog.log(f'heard    "{perf.get("transcript", "")}"')
-    if lag_s:
-        voicelog.log(f"vad      client wait {lag_s:.2f}s  [silence + queue drain]")
-    voicelog.log(
-        f"stt      {perf['stt'] / 1000:.2f}s  "
-        f"[connect {timing.get('connect', 0.0) / 1000:.2f} | "
-        f"listen {timing.get('listen', 0.0) / 1000:.2f} | "
-        f"finalize {timing.get('finalize', 0.0) / 1000:.2f}]"
-    )
-
-    if perf.get("fast_path"):
-        confidence = perf.get("confidence")
-        conf_s = "?" if confidence is None else f"{confidence:.2f}"
-        voicelog.log(
-            f"intent   {perf.get('intent', '?')}  conf {conf_s}  "
-            f"(+{perf.get('intent_ms', -1.0) / 1000:.2f}s)"
-        )
-    else:
-        voicelog.log(
-            f"agent    first text +{perf.get('first_text_ms', -1.0) / 1000:.2f}s  "
-            f"[connect ready: {hidden}]"
-        )
-
-    voicelog.log(
-        f"tts      open {getattr(session, 'connect_ms', 0.0) / 1000:.2f}s  "
-        f"[hidden under stt: {hidden}]  ttfb {stats.get('ttfb', -1.0) / 1000:.2f}s"
-    )
-
-    if perf.get("fast_path"):
-        voicelog.log(
-            f'said     "{perf.get("say_text", "")}"  '
-            f"audio {stats.get('audio_ms', 0.0) / 1000:.2f}s"
-        )
-    else:
-        voicelog.log(
-            f"said     (llm) {int(stats.get('turns', 0))} turn(s)  "
-            f"audio {stats.get('audio_ms', 0.0) / 1000:.2f}s"
-        )
-
-    s2a = "n/a" if speech_to_audio is None else f"{speech_to_audio:.2f}s"
-    voicelog.log(f"total    {t_end - anchor:.2f}s  speech->audio {s2a}")
-    with contextlib.suppress(Exception):
-        session.report()
-
-def get_history() -> tuple[list[dict], int]:
-    """Load the wake conversation history as OpenAI messages, plus its ID.
-
-    Backed by the singleton memory conversation (logic/memory.py). The replay
-    reuses chat.build_messages, so prompt/agent/tool rows are rebuilt exactly
-    like the chat UI does — one format, one source of truth. If the
-    conversation has been idle for over an hour it is reset first (the hourly
-    renewal), so a session that slept starts fresh. Best-effort: a DB failure
-    degrades to a stateless turn with no session id, never an error.
-    """
-    try:
-        with SessionLocal() as db:
-            conversation = get_or_create_memory_conversation(db)
-            reset_if_stale(conversation, db)
-            schema = ConversationSchema.model_validate(conversation)
-            return build_messages(schema, AUDIO_SYSTEM_PROMPT), conversation.id
-    except Exception as exc:
-        voicelog.log(f"history ! load failed: {exc}")
-        return [], -1
-
-
-def _save_voice_turn(new_rows: list[MessageBase]) -> None:
-    """Persist one voice turn's rows (prompt first) into the wake conversation.
-
-    ``new_rows`` is composed at the call site: the transcript as the first
-    'prompt' row, then the agent's actions in DB format (agent text and
-    tool call/result records, built by chat._db_format_new_messages).
-    Best-effort: a DB failure must never break the audio flow. The append via
-    edit_conversation_logic refreshes last_used, which is exactly the idle
-    clock reset_if_stale reads, so usage keeps the session rolling.
-    """
-    if not new_rows or not new_rows[0].text.strip():
-        return
-    try:
-        with SessionLocal() as db:
-            conversation = get_or_create_memory_conversation(db)
-            edit_conversation_logic(conversation.id, ConversationUpdate(messages=new_rows), db=db)
-    except Exception as exc:
-        voicelog.log(f"history ! save failed: {exc}")
 
 
 # Race window: Jev classifies while the orchestrator's first tokens stream.
@@ -438,7 +305,7 @@ async def voice_agent_logic(
         if preopened_ws is not None:
             with contextlib.suppress(Exception):
                 await preopened_ws.close()
-        _print_empty_turn(perf)
+        print_empty_turn(perf)
         if streaming_path:
             yield {"type": "end"}
         return
@@ -618,5 +485,5 @@ async def voice_agent_logic(
         else:
             agent_rows = _db_format_new_messages(messages[base_len:])
         new_rows = [MessageBase(type='prompt', text=transcription), *agent_rows]
-        await asyncio.to_thread(_save_voice_turn, new_rows)
-        _print_voice_summary(perf, stats, session)
+        await asyncio.to_thread(save_voice_turn, new_rows)
+        print_voice_summary(perf, stats, session)
