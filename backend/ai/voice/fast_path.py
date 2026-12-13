@@ -1,8 +1,14 @@
-"""Fast-path router: classify the transcript with Jev before waking the LLM.
+"""Fast path for the voice pipeline, in two stages.
 
-Weather and time questions get a prefabricated sentence answered straight to
-TTS; everything else falls through to the normal orchestrator path. Jev is a
-"System One" decision model (typed questions, not chat), called via OpenRouter.
+Stage 1 — regex: a local, network-free matcher decides written time and
+weather questions and the EMPTY case (silence, wake-word false positive)
+in a fraction of a millisecond, answering with a prefabricated sentence.
+
+Stage 2 — the race: transcripts the regex cannot decide go to Jev (the
+"System One" decision model, called via OpenRouter) AND the LLM
+simultaneously; whoever is ready first wins (resolved in voice/agent.py
+at the first spoken unit). Jev is never called for a transcript the
+regex already decided.
 """
 
 import asyncio
@@ -16,6 +22,7 @@ from zoneinfo import ZoneInfo
 
 from . import log as voicelog
 from ..credentials import get_provider_key
+from ...logic.weather import get_weather
 
 JEV_ENDPOINT = "https://openrouter.ai/api/alpha/decisions"
 JEV_MODEL = "typesafe/jev-1.13"
@@ -27,7 +34,6 @@ _INTENT_KEYS = ["time", "weather", "other"]
 # accent-stripped, whitespace-collapsed) so "que" and "que" with an accent both
 # match. Deliberately narrow: only clear CURRENT-time / CURRENT-weather phrasings
 # qualify, because a wrong fast-path answers the WRONG question and kills the
-# turn. Everything uncertain returns None and is left to Jev / the LLM.
 
 # Time: prefer near-terminal phrasings so scheduling questions that merely start
 # with "que hora ..." (e.g. "que hora es la reunion con Ana") do not match. The
@@ -35,7 +41,7 @@ _INTENT_KEYS = ["time", "weather", "other"]
 _TIME_RE = re.compile(
     r"(?:"
     r"(?:me\s+dices|dime|decime)\s+la\s+hora"
-    r"|que\s+hora\s+(?:es|son)"
+    r"|(?<!a\s)que\s+hora\s+(?:es|son)"
     r"|que\s+hora\s+tenes"
     r"|la\s+hora"
     r"|what'?s\s+the\s+time"
@@ -79,8 +85,7 @@ def _quick_intent(transcript: str) -> str | None:
     """Return "time", "weather" or None from a local, network-free match.
 
     Conservative by design: only unambiguous current-time / current-weather
-    phrasings match. Anything else (durations, scheduling, tasks) returns None so
-    Jev, and then the LLM, still get a chance to decide.
+    phrasings match. Anything else (durations, scheduling, tasks) returns None
     """
     if not transcript:
         return None
@@ -106,26 +111,17 @@ def _build_questions() -> dict:
     }
 
 
-def _classify(transcript: str, info: dict | None = None) -> str:
-    """Return "time", "weather" or "other". Never raises: a router failure must
-    degrade to the normal LLM path, not kill the turn.
+def classify_with_jev(transcript: str, info: dict | None = None) -> str:
+    """Return "time", "weather" or "other" from the Jev decision model.
 
-    ``info``, when given, is filled with the RAW choice and confidence for the
-    turn log (the return value is the post-threshold decision).
+    Never raises: a router failure must degrade to the normal LLM path,
+    not kill the turn. ``info``, when given, is filled with the RAW choice
+    and confidence for the turn log (the return value is the
+    post-threshold decision).
     """
     if info is not None:
         info.setdefault("intent", "other")
         info.setdefault("confidence", None)
-    # Local short-circuit: an obvious time/weather question never needs the
-    # ~0.7s Jev round-trip. The regex match is effectively certain, so report
-    # full confidence for the turn log.
-    quick = _quick_intent(transcript)
-    if quick is not None:
-        if info is not None:
-            info["intent"] = quick
-            info["confidence"] = 1.0
-        voicelog.debug(f"quick={quick!r}", source="jev")
-        return quick
     try:
         payload = {"model": JEV_MODEL, "state": transcript, "questions": _build_questions()}
         request = urllib.request.Request(
@@ -166,31 +162,48 @@ def _prefab_time() -> str:
     return f"Son las {now.strftime('%H:%M')}."
 
 
-def _prefab_weather() -> str:
-    # Lazy import: tools.read pulls in DB/yfinance at import time.
+def _prefab_weather() -> str | None:
+    """Build the spoken weather sentence, or None to degrade to the LLM path."""
+    data = get_weather()
+    if not isinstance(data, dict) or "error" in data:
+        return "Lo siento, no pude consultar el tiempo ahora mismo."
     try:
-        from ..tools.read import Weather
-
-        data = Weather()
-        if not isinstance(data, dict) or "error" in data:
-            return "Lo siento, no pude consultar el tiempo ahora mismo."
         return (
             f"En {data['city']} hay {data['temp_c']} grados y {data['condition'].lower()}, "
             f"con sensación de {data['feels_like_c']} grados."
         )
     except Exception:
-        # A prefab failure must never silence the turn: degrade to the LLM path.
+        # A malformed payload must never silence the turn: degrade to the LLM.
         return None
 
 
-async def route_fast_path(transcript: str, info: dict | None = None) -> str | None:
-    """Return a prefabricated reply for time/weather utterances, else None.
-
-    ``info``, when given, receives ``{"intent", "confidence"}`` for the turn log.
-    """
-    intent = await asyncio.to_thread(_classify, transcript, info)
+async def prefab_reply(intent: str) -> str | None:
+    """Build the prefabricated reply for a decided intent, else None."""
     if intent == "time":
         return _prefab_time()
     if intent == "weather":
         return await asyncio.to_thread(_prefab_weather)
     return None
+
+
+async def regex_fast_path(transcript: str, info: dict | None = None) -> str | None:
+    """Stage 1: decide written time/weather and empty transcripts locally.
+
+    Returns the prefabricated reply, "" for an empty transcript (silence or
+    a wake-word false positive — a decision, never a fall-through), or None
+    when the transcript must go to the Jev/LLM race. Network-free except the
+    weather fetch, which is inherent to answering weather.
+    """
+    if not transcript or not transcript.strip():
+        return ""
+    quick = _quick_intent(transcript)
+    if quick is None:
+        return None
+    if info is not None:
+        info["intent"] = quick
+        info["confidence"] = 1.0
+    voicelog.debug(f"quick={quick!r}", source="regex")
+    return await prefab_reply(quick)
+
+
+__all__ = ["classify_with_jev", "prefab_reply", "regex_fast_path"]
