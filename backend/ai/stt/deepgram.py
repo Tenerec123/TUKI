@@ -54,6 +54,12 @@ class DeepgramSTTProvider(STTProvider):
         headers = {"Authorization": f"Token {api_key}"}
         ws = websockets.connect(url, additional_headers=headers)
         conn = await ws.__aenter__()
+        # Keep Deepgram alive during the idle period before audio arrives:
+        # send a KeepAlive so the 10s no-audio timeout doesn't fire.
+        try:
+            await conn.send(json.dumps({"type": "KeepAlive"}))
+        except Exception:
+            pass
         # Keep a reference to the context manager for close (stored on the conn).
         conn._cm = ws
         return conn
