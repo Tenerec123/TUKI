@@ -7,6 +7,7 @@ from ..ai.stream_manager import stream_manager
 from ..ai.chat import chat_persistence_wrapper
 from ..ai.agent import openai_agent
 from ..ai.voice.agent import voice_agent_logic
+from ..ai.voice.debug import audio_stats, dump_turn_audio
 from ..ai.config import get_model_config, AUDIO_SYSTEM_PROMPT
 from ..ai.tools.discovery import ALL_TOOL_SCHEMAS
 import asyncio
@@ -135,19 +136,26 @@ async def voice_agent_ws(websocket: WebSocket):
         """Yield incoming binary audio frames until the utterance ends."""
         chunk_count = 0
         total_bytes = 0
+        # [voice-dbg] empty-transcript hunt: keep a copy of the whole turn
+        # so it can be dumped as WAV and inspected when STT comes back empty.
+        turn_audio = bytearray()
         # First message may already be audio (no "start" frame) — yield it.
         if first_msg is not None and first_msg.get("bytes"):
             chunk_count += 1
             total_bytes += len(first_msg["bytes"])
+            turn_audio += first_msg["bytes"]
             yield first_msg["bytes"]
         while True:
             message = await websocket.receive()
             if message.get("type") == "websocket.disconnect":
                 print(f"[voice-agent-ws] client disconnected after {chunk_count} chunks / {total_bytes} bytes")
+                print(f"[voice-dbg] disc audio {audio_stats(bytes(turn_audio))}")
+                print(f"[voice-dbg] disc dump {dump_turn_audio(bytes(turn_audio), tag='disc')}")
                 return
             if message.get("bytes"):
                 chunk_count += 1
                 total_bytes += len(message["bytes"])
+                turn_audio += message["bytes"]
                 yield message["bytes"]
             if message.get("text"):
                 try:
@@ -163,6 +171,8 @@ async def voice_agent_ws(websocket: WebSocket):
                     except (TypeError, ValueError):
                         pass
                     print(f"[voice-agent-ws] end frame -> received {chunk_count} chunks / {total_bytes} bytes")
+                    print(f"[voice-dbg] audio {audio_stats(bytes(turn_audio))}")
+                    print(f"[voice-dbg] dump {dump_turn_audio(bytes(turn_audio))}")
                     return
 
     try:

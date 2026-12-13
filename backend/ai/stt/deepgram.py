@@ -124,6 +124,8 @@ class DeepgramSTTProvider(STTProvider):
         """
         url = self._build_url(language, raw_pcm)
         voicelog.debug(f"connecting {url}", source="stt")
+        # [stt-dbg] empty-transcript hunt: always-on connect trace.
+        print(f"[stt-dbg] connect {url}")
 
         t_start = time.perf_counter()
         transcript = ""
@@ -159,6 +161,7 @@ class DeepgramSTTProvider(STTProvider):
             voicelog.debug(
                 f"forwarded {chunk_count} chunks / {total_bytes} bytes", source="stt"
             )
+            print(f"[stt-dbg] forwarded {chunk_count} chunks / {total_bytes} bytes")
 
             # Signal that no more audio will be sent. Deepgram's documented
             # close message is CloseStream (not "Close").
@@ -217,6 +220,19 @@ class DeepgramSTTProvider(STTProvider):
                     f"speech_final={data.get('speech_final')}",
                     source="stt",
                 )
+                # [stt-dbg] empty-transcript hunt: trace every Deepgram frame.
+                if msg_type in ("Results", "Transcript"):
+                    dbg_alts = data.get("channel", {}).get("alternatives", [])
+                    dbg_text = (dbg_alts[0].get("transcript", "") if dbg_alts else "").strip()
+                    print(
+                        f"[stt-dbg] Results is_final={data.get('is_final')} "
+                        f"speech_final={data.get('speech_final')} "
+                        f"from_endpoint={data.get('from_endpoint')} "
+                        f"duration={data.get('duration')} "
+                        f"transcript={dbg_text[:100]!r}"
+                    )
+                else:
+                    print(f"[stt-dbg] {msg_type} {str(data)[:140]}")
                 if msg_type == "Metadata":
                     # Metadata is Deepgram's end-of-stream marker: every
                     # result has been flushed, so stop waiting.
@@ -274,5 +290,11 @@ class DeepgramSTTProvider(STTProvider):
             f"session closed  chunks={chunk_count} bytes={total_bytes} "
             f"finals={len(final_segments)} transcript={transcript!r}",
             source="stt",
+        )
+        # [stt-dbg] empty-transcript hunt: session outcome in one line.
+        print(
+            f"[stt-dbg] done bytes_fwd={total_bytes} finals={len(final_segments)} "
+            f"last_interim={last_interim[:60]!r} transcript={transcript[:100]!r} "
+            f"error={error_description!r}"
         )
         return transcript

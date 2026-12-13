@@ -167,6 +167,7 @@ async def transcribe_stream_with_fallback(
                     transcript = await provider.transcribe_stream(stream, **kwargs)
         except Exception as exc:
             last_error = exc
+            print(f"[stt-dbg] provider {name} raised: {type(exc).__name__}: {exc}")
             # A failed streaming provider may have stopped consuming the source.
             # Drain it so the fallback receives the complete utterance.
             if not source_consumed:
@@ -178,6 +179,7 @@ async def transcribe_stream_with_fallback(
         if _transcript_ok(transcript):
             return transcript
         returned_empty = True
+        print(f"[stt-dbg] provider {name} returned no text (timing={getattr(provider, 'timing', None)})")
         # An empty success consumes no more source; make sure the fallback
         # receives the complete utterance.
         if not source_consumed:
